@@ -1,0 +1,5 @@
+.prime/captain/
+__pycache__/
+.venv/
+*.pyc
+results/
