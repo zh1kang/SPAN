@@ -30,7 +30,13 @@ from span.evaluation.language_modeling import make_eval_hook
 from span.grouping import QuantileTable
 from span.model import Transformer
 from span.training.config import RunConfig, dump_resolved, load_config, score_signal
-from span.training.manifest import login_guard, now, write_run_manifest
+from span.training.manifest import (
+    git_state,
+    hardware,
+    login_guard,
+    now,
+    write_run_manifest,
+)
 from span.training.trainer import CHECKPOINT_NAME, BlockScores, Trainer
 
 
@@ -49,6 +55,9 @@ def _overrides(items: list[tuple[list[str], object]]) -> dict:
             if part in node and not isinstance(node[part], dict):
                 raise ValueError(f"--set {'.'.join(path)} conflicts with another --set")
             node = node.setdefault(part, {})
+        # A later section value (data={...}) would drop the keys set in it before.
+        if path[-1] in node and isinstance(node[path[-1]], dict):
+            raise ValueError(f"--set {'.'.join(path)} conflicts with another --set")
         node[path[-1]] = value
     return out
 
@@ -68,6 +77,10 @@ def run(
         torch.cuda.set_device(device)
     else:
         device = torch.device("cpu")
+    # Read once, before training: a copy without .git or SPAN_GIT_COMMIT, or a failing
+    # nvidia-smi, stops the job here and not at its first checkpoint.
+    git = git_state()
+    hardware_info = hardware(device)
 
     # Every data check runs before the output directory is created.
     root = Path(cfg.data.root)
@@ -103,6 +116,8 @@ def run(
             argv=argv,
             started=started,
             start_step=start_step,
+            git=git,
+            hardware_info=hardware_info,
         )
 
     kwargs["checkpoint_hook"] = write_manifest

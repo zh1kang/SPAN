@@ -2,6 +2,8 @@
 # Evaluate a run's checkpoint on dev or test (both streams, bootstrap CIs) on one GPU:
 #     sbatch slurm/eval.sbatch OUT_NAME SPLIT
 # Writes $SPAN_RUNS/OUT_NAME/eval_SPLIT.json and records it in the run manifest.
+# Slurm opens the log files below (literal paths in $SPAN_LOGS) before this script runs;
+# run slurm/setup_env.sh once first, because it creates that folder.
 #SBATCH --job-name=span-eval
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
@@ -10,8 +12,8 @@
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=32G
 #SBATCH --time=02:00:00
-#SBATCH --output=/scratch/gpfs/JORDANAT/caleb/logs/%x-%j.out
-#SBATCH --error=/scratch/gpfs/JORDANAT/caleb/logs/%x-%j.err
+#SBATCH --output=/scratch/gpfs/JORDANAT/caleb/span/logs/%x-%j.out
+#SBATCH --error=/scratch/gpfs/JORDANAT/caleb/span/logs/%x-%j.err
 set -euo pipefail
 
 env_sh=${SLURM_SUBMIT_DIR:-}/slurm/env.sh

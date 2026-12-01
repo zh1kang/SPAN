@@ -1,7 +1,7 @@
 #!/bin/bash
 # Download the pinned FineWeb-Edu files on a login or visualization node (compute nodes have no
 # internet), into $SPAN_DATA_ROOT/raw:
-#     cd /scratch/gpfs/JORDANAT/caleb/span && bash slurm/download.sh
+#     cd /scratch/gpfs/JORDANAT/caleb/span/span && bash slurm/download.sh
 # Hugging Face network access is on for this one command only; env.sh keeps it off elsewhere.
 set -euo pipefail
 

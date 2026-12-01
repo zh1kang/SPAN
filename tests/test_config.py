@@ -483,3 +483,26 @@ def test_login_guard_evaluate(scored_root, tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("SLURMD_NODENAME", "della-test")
     evaluate.main(["--run", str(out), "--split", "dev"])
     assert (out / "eval_dev.json").exists()
+
+
+@pytest.mark.parametrize(
+    "items",
+    [
+        ["data.root=/a", "data={root: /b}"],
+        ["data={root: /a}", "data={bos_id: 0}"],
+        ["data.root=/a", "data=1"],
+    ],
+)
+def test_train_cli_set_refuses_replacing_a_section(items):
+    # A later --set of a whole section would drop the keys set before it, such as the
+    # data.root a job script sets.
+    train = load_train_script()
+    with pytest.raises(ValueError, match="conflicts with another --set"):
+        train._overrides([train._parse_set(item) for item in items])
+
+
+def test_train_cli_set_merges_keys():
+    train = load_train_script()
+    items = ["data={root: /a}", "data.bos_id=0", "seed=1", "seed=2"]
+    overrides = train._overrides([train._parse_set(item) for item in items])
+    assert overrides == {"data": {"root": "/a", "bos_id": 0}, "seed": 2}

@@ -8,6 +8,7 @@ entry; local runs (no SLURM_JOB_ID) share the entry with id null.
 import dataclasses
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -42,6 +43,8 @@ SCORER_KEYS = (
     "score_cache_index_sha256",
 )
 _REPO = Path(__file__).resolve().parents[2]  # holds scripts/train.py
+GIT_COMMIT_ENV = "SPAN_GIT_COMMIT"
+_COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
 
 def login_guard(script: str, job_script: str) -> str | None:
@@ -91,10 +94,23 @@ def _git(*args: str) -> str:
 
 
 def git_state() -> dict:
-    return {
-        "commit": _git("rev-parse", "HEAD").strip(),
-        "dirty": bool(_git("status", "--porcelain").strip()),
-    }
+    """Commit and dirty flag of the repository that holds scripts/train.py.
+
+    A copy made by slurm/sync.sh has no .git (a repository above it is not this one); its
+    commit is SPAN_GIT_COMMIT, and dirty is None because nothing can check the copy.
+    """
+    if (_REPO / ".git").exists():
+        return {
+            "commit": _git("rev-parse", "HEAD").strip(),
+            "dirty": bool(_git("status", "--porcelain").strip()),
+        }
+    commit = os.environ.get(GIT_COMMIT_ENV, "")
+    if not _COMMIT.fullmatch(commit):
+        raise RuntimeError(
+            f"{_REPO} has no .git and {GIT_COMMIT_ENV}={commit!r} is not a commit hash; "
+            "copy the repository with slurm/sync.sh and source slurm/env.sh"
+        )
+    return {"commit": commit, "dirty": None}
 
 
 def hardware(device: torch.device) -> dict:
@@ -166,10 +182,14 @@ def write_run_manifest(
     argv: Sequence[str],
     started: str,
     start_step: int,
+    git: Mapping,
+    hardware_info: Mapping,
 ) -> Path:
     """Write out_dir/run_manifest.json atomically (call on rank 0 after the last checkpoint).
 
-    started and start_step describe this invocation; earlier jobs come from the existing file.
+    started, start_step, git (git_state()), and hardware_info (hardware()) describe this
+    invocation; the caller reads git and hardware_info before training, so a missing value
+    stops the job before its first step. Earlier jobs come from the existing file.
     """
     if status not in STATUSES:
         raise ValueError(f"status must be one of {STATUSES}, got {status!r}")
@@ -208,9 +228,9 @@ def write_run_manifest(
             "step": step,
         },
         "counters": trainer.budget.metrics(),
-        "git": git_state(),
+        "git": dict(git),
         "jobs": _merge_job(previous.get("jobs", []), job),
-        "hardware": hardware(trainer.device),
+        "hardware": dict(hardware_info),
         "software": software(),
         "timestamps": {
             "started": previous.get("timestamps", {}).get("started", started),

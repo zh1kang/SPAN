@@ -6,6 +6,8 @@
 # --config, --out, or data.root again are refused. Submitting the same OUT_NAME again resumes
 # from its checkpoint, so a run longer than --time continues in a new job.
 # Della chooses the QOS from --time (gpu-short up to 24 hours).
+# Slurm opens the log files below (literal paths in $SPAN_LOGS) before this script runs;
+# run slurm/setup_env.sh once first, because it creates that folder.
 #SBATCH --job-name=span-train
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
@@ -14,8 +16,8 @@
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=64G
 #SBATCH --time=24:00:00
-#SBATCH --output=/scratch/gpfs/JORDANAT/caleb/logs/%x-%j.out
-#SBATCH --error=/scratch/gpfs/JORDANAT/caleb/logs/%x-%j.err
+#SBATCH --output=/scratch/gpfs/JORDANAT/caleb/span/logs/%x-%j.out
+#SBATCH --error=/scratch/gpfs/JORDANAT/caleb/span/logs/%x-%j.err
 set -euo pipefail
 
 env_sh=${SLURM_SUBMIT_DIR:-}/slurm/env.sh

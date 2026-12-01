@@ -594,6 +594,16 @@ class Trainer:
         with open(self.out_dir / METRICS_NAME, "a") as handle:
             handle.write(json.dumps(record) + "\n")
 
+    def _evaluate(self) -> None:
+        """Run the eval hook without changing the training peak-memory counters."""
+        self.eval_hook(self)
+        if self.device.type == "cuda":
+            # step() reads the peaks into the budget before this; dropping eval's cached blocks
+            # and resetting the peaks keeps eval memory out of the next step's values.
+            torch.cuda.synchronize(self.device)
+            torch.cuda.empty_cache()
+            torch.cuda.reset_peak_memory_stats(self.device)
+
     @property
     def complete(self) -> bool:
         """True once the start-of-step compute fraction has reached 1."""
@@ -619,7 +629,7 @@ class Trainer:
             if self.eval_hook is not None:
                 for target in training.eval_compute_fractions:
                     if before < target <= fraction:
-                        self.eval_hook(self)
+                        self._evaluate()
             saved = (
                 self.budget.optimizer_steps % training.checkpoint_interval_steps == 0
             )

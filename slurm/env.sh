@@ -2,12 +2,19 @@
 # Della environment for SPAN (SPAN.md 12.1). Source it; it writes no file:
 #     source slurm/env.sh      (interactive shells, login scripts, and every job script)
 #     span_mkdirs              (creates the directories below; job scripts call it)
-# ROOT defaults to /scratch/gpfs/JORDANAT/caleb and must resolve to that folder or below it.
-# Every cache, temp, environment, data, run, and log directory is beneath ROOT. Python
-# commands run offline; download.sh turns the Hugging Face network on for its one command.
+# The scratch folder of this account holds other projects, so SPAN writes only below SPAN_BASE.
+# ROOT defaults to SPAN_BASE and must resolve to SPAN_BASE or below it. Every cache, temp,
+# environment, data, and run directory is beneath ROOT; the repository is $ROOT/span (the
+# target of slurm/sync.sh). Python commands run offline; download.sh turns the Hugging Face
+# network on for its one command.
+# Slurm opens the #SBATCH --output and --error files before a job script runs, so they are
+# literal paths in SPAN_BASE/logs (SPAN_LOGS, the same for every ROOT). slurm/setup_env.sh
+# creates that folder; without it a job fails and writes no log.
+# SPAN_GIT_COMMIT is the commit in $SPAN_REPO/.span_git_commit (written by slurm/sync.sh), or
+# unset when that file is missing; scripts/train.py uses it when the repository has no .git.
 # This file does not set -e: it is sourced into interactive shells too.
 
-SPAN_SCRATCH=/scratch/gpfs/JORDANAT/caleb
+SPAN_BASE=/scratch/gpfs/JORDANAT/caleb/span
 
 # Absolute path with ".", "..", and repeated "/" removed (lexical; no symlinks followed).
 span_normalize() {
@@ -69,9 +76,9 @@ span_mkdirs() {
 # span_check_args SCRIPT OWNED ARG...: refuse an ARG that sets what the job script sets itself.
 # OWNED is a space-separated list of options (--out) and config keys (data.root). argparse
 # keeps the last value of an option and accepts any unique prefix of its name, so --ou=X and
-# --set data.root=X after the script's own value would replace it.
+# --set data.root=X or --set "data={root: X}" after the script's own value would replace it.
 span_check_args() {
-    local script=$1 owned=$2 arg own
+    local script=$1 owned=$2 arg own key
     shift 2
     for arg in "$@"; do
         for own in $owned; do
@@ -83,9 +90,17 @@ span_check_args() {
                 esac
                 ;;
             *)
+                # KEY=VALUE or --set=KEY=VALUE: KEY sets OWN when it is OWN, a section that
+                # holds OWN (data={root: X}), or a key inside OWN.
                 case $arg in
-                "$own"=* | --set="$own"=*) ;;
+                *=*) ;;
                 *) continue ;;
+                esac
+                key=${arg#--set=}
+                key=${key%%=*}
+                case $own in
+                "$key" | "$key".*) ;;
+                *) case $key in "$own".*) ;; *) continue ;; esac ;;
                 esac
                 ;;
             esac
@@ -137,11 +152,11 @@ span_check_cuda() {
 }
 
 span_env() {
-    local scratch root repo
-    scratch=$(span_resolve "$SPAN_SCRATCH") || return 1
-    root=$(span_resolve "${ROOT:-$SPAN_SCRATCH}") || return 1
-    if ! span_under "$root" "$scratch"; then
-        echo "env.sh: ROOT=${ROOT:-} resolves to $root, which is not $SPAN_SCRATCH or below it" >&2
+    local base root repo
+    base=$(span_resolve "$SPAN_BASE") || return 1
+    root=$(span_resolve "${ROOT:-$SPAN_BASE}") || return 1
+    if ! span_under "$root" "$base"; then
+        echo "env.sh: ROOT=${ROOT:-} resolves to $root, which is not $SPAN_BASE or below it" >&2
         return 1
     fi
     repo=$(span_resolve "$root/span") || return 1
@@ -177,7 +192,13 @@ span_env() {
     export UV_PROJECT_ENVIRONMENT=$SPAN_VENV
     export SPAN_DATA_ROOT=$ROOT
     export SPAN_RUNS=$ROOT/runs
-    export SPAN_LOGS=$ROOT/logs
+    export SPAN_LOGS=$base/logs
+    if [ -f "$repo/.span_git_commit" ]; then
+        SPAN_GIT_COMMIT=$(<"$repo/.span_git_commit") || return 1
+        export SPAN_GIT_COMMIT
+    else
+        unset SPAN_GIT_COMMIT
+    fi
     export HF_HUB_OFFLINE=1
     export HF_DATASETS_OFFLINE=1
 }

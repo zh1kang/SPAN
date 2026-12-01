@@ -1,7 +1,8 @@
 #!/bin/bash
 # Build the Python environment on a Della login node (needs network; never inside a job):
-#     cd /scratch/gpfs/JORDANAT/caleb/span && bash slurm/setup_env.sh
-# Creates the directories of env.sh, installs uv into $ROOT/bin if it is not on PATH (no shell
+#     cd /scratch/gpfs/JORDANAT/caleb/span/span && bash slurm/setup_env.sh
+# Creates the directories of env.sh (with $SPAN_LOGS, where the #SBATCH --output and --error
+# paths of every job script point), installs uv into $ROOT/bin if it is not on PATH (no shell
 # rc file is changed), runs `uv sync --locked` into $SPAN_VENV, and checks that the node's
 # NVIDIA driver supports the CUDA version torch was built for (GPU jobs check it again at start,
 # because login nodes usually have no nvidia-smi).

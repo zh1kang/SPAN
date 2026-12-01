@@ -16,7 +16,9 @@ from span.data.corpus import ROOT_ENV_VARS
 
 REPO = Path(__file__).resolve().parents[1]
 SLURM = REPO / "slurm"
+# The shared scratch folder holds other projects; SPAN writes only below BASE.
 SCRATCH = "/scratch/gpfs/JORDANAT/caleb"
+BASE = f"{SCRATCH}/span"
 BASH = "/bin/bash"
 SCRIPTS = sorted(p for p in SLURM.iterdir() if p.is_file())
 NAMES = {
@@ -29,6 +31,7 @@ NAMES = {
     "train.sbatch",
     "eval.sbatch",
     "smoke.sbatch",
+    "sync.sh",
 }
 SYSTEM_PATHS = {"/usr/bin/env", "/bin/bash", "/dev/null"}
 ENV_VARS = (
@@ -123,10 +126,15 @@ def test_strict_mode(path):
 
 
 @pytest.mark.parametrize("path", SCRIPTS, ids=lambda p: p.name)
-def test_no_paths_outside_scratch(path):
+def test_no_paths_outside_base(path):
     for line in code_lines(path):
         for found in ABSOLUTE.findall(line):
-            assert found.startswith(SCRATCH) or found in SYSTEM_PATHS, (path.name, line)
+            under = found == BASE or found.startswith(BASE + "/")
+            assert under or found in SYSTEM_PATHS, (path.name, line)
+    # Comments too: the scratch folder is named only as BASE or a path below it.
+    for match in re.finditer(re.escape(SCRATCH), text_of(path)):
+        rest = text_of(path)[match.end() :]
+        assert re.match(r"/span(/|\b|$)", rest), (path.name, rest[:40])
     text = "\n".join(code_lines(path))
     for token in ("$HOME", "${HOME}", "~/", "/home/", ".bashrc", ".bash_profile"):
         assert token not in text, (path.name, token)
@@ -148,40 +156,61 @@ def source_env(**extra) -> subprocess.CompletedProcess:
     return run_bash(["-c", "source slurm/env.sh && env"], clean_env(**extra))
 
 
+def env_of(result: subprocess.CompletedProcess) -> dict[str, str]:
+    return dict(
+        line.split("=", 1) for line in result.stdout.splitlines() if "=" in line
+    )
+
+
 def test_env_sh_exports_under_root():
     existed = Path(SCRATCH).exists()
     result = source_env()
     assert result.returncode == 0, result.stderr
-    env = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
-    assert env["ROOT"] == SCRATCH
+    env = env_of(result)
+    assert env["ROOT"] == BASE
     for var in ENV_VARS:
-        assert env[var] == SCRATCH or env[var].startswith(SCRATCH + "/"), var
+        assert env[var] == BASE or env[var].startswith(BASE + "/"), var
     for var, sub in ROOT_ENV_VARS.items():
-        assert env[var] == str(Path(SCRATCH) / sub), var
-    assert env["SPAN_REPO"] == f"{SCRATCH}/span"
-    assert env["SPAN_VENV"] == env["UV_PROJECT_ENVIRONMENT"] == f"{SCRATCH}/span/.venv"
-    assert env["SPAN_DATA_ROOT"] == SCRATCH
-    assert env["SPAN_RUNS"] == f"{SCRATCH}/runs"
-    assert env["SPAN_LOGS"] == f"{SCRATCH}/logs"
+        assert env[var] == str(Path(BASE) / sub), var
+    assert env["SPAN_REPO"] == f"{BASE}/span"
+    assert env["SPAN_VENV"] == env["UV_PROJECT_ENVIRONMENT"] == f"{BASE}/span/.venv"
+    assert env["SPAN_DATA_ROOT"] == BASE
+    assert env["SPAN_RUNS"] == f"{BASE}/runs"
+    assert env["SPAN_LOGS"] == f"{BASE}/logs"
     assert env["HF_HUB_OFFLINE"] == env["HF_DATASETS_OFFLINE"] == "1"
     assert Path(SCRATCH).exists() == existed  # sourcing creates nothing
 
 
 def test_env_sh_accepts_subdirectory_root():
-    result = source_env(ROOT=f"{SCRATCH}/trial//./a")
+    result = source_env(ROOT=f"{BASE}/trial//./a")
     assert result.returncode == 0, result.stderr
-    assert f"ROOT={SCRATCH}/trial/a\n" in result.stdout
-    assert f"TMPDIR={SCRATCH}/trial/a/tmp\n" in result.stdout
+    env = env_of(result)
+    assert env["ROOT"] == f"{BASE}/trial/a"
+    assert env["TMPDIR"] == f"{BASE}/trial/a/tmp"
+    # The #SBATCH --output and --error paths are literal, so the Slurm log folder is BASE/logs
+    # for every ROOT.
+    assert env["SPAN_LOGS"] == f"{BASE}/logs"
 
 
 @pytest.mark.parametrize(
     "root",
-    ["/tmp/x", f"{SCRATCH}/../x", f"{SCRATCH}x", "/scratch/gpfs/JORDANAT", "relative"],
+    [
+        "/tmp/x",
+        SCRATCH,
+        f"{SCRATCH}/",
+        f"{SCRATCH}/other",
+        f"{SCRATCH}/.cache",
+        f"{BASE}/../x",
+        f"{BASE}x",
+        f"{SCRATCH}x",
+        "/scratch/gpfs/JORDANAT",
+        "relative",
+    ],
 )
 def test_env_sh_refuses_other_root(root):
     result = source_env(ROOT=root)
     assert result.returncode != 0
-    assert "not" in result.stderr and SCRATCH in result.stderr
+    assert "not" in result.stderr and BASE in result.stderr
     assert "HF_HOME=" not in result.stdout
 
 
@@ -194,7 +223,7 @@ def test_env_sh_refuses_repo_symlink_outside_root(tmp_path):
     (root / "span").symlink_to(tmp_path / "elsewhere")
     resolved = str(root.resolve())
     script = tmp_path / "env.sh"
-    script.write_text(text_of(SLURM / "env.sh").replace(SCRATCH, resolved))
+    script.write_text(text_of(SLURM / "env.sh").replace(BASE, resolved))
     result = run_bash(["-c", f"source {script} && env"], clean_env(ROOT=resolved))
     assert result.returncode != 0
     assert "SPAN_REPO" in result.stderr
@@ -255,10 +284,12 @@ def test_sbatch_headers():
     for path in SLURM.glob("*.sbatch"):
         options = sbatch_options(path)
         assert "--job-name" in options, path.name
-        for key in ("--output", "--error"):
-            assert options[key].startswith(f"{SCRATCH}/logs/"), (path.name, key)
-            assert "%x-%j" in options[key], (path.name, key)
+        # Slurm opens these files before the script runs: literal paths in BASE/logs, which
+        # setup_env.sh creates.
+        assert options["--output"] == f"{BASE}/logs/%x-%j.out", path.name
+        assert options["--error"] == f"{BASE}/logs/%x-%j.err", path.name
         text = text_of(path)
+        assert "setup_env.sh" in text, path.name
         assert '"$SLURM_SUBMIT_DIR/slurm/env.sh"' in text or "SLURM_SUBMIT_DIR" in text
 
 
@@ -320,15 +351,13 @@ FAKE_NVIDIA_SMI = (
 
 
 def fake_della(tmp_path) -> tuple[Path, dict]:
-    """A copy of slurm/ under ROOT=tmp/root/span with the scratch prefix replaced by ROOT, a fake
-    venv Python, and a fake nvidia-smi."""
+    """A copy of slurm/ under ROOT=tmp/root/span with BASE replaced by ROOT, a fake venv Python,
+    and a fake nvidia-smi."""
     root = (tmp_path / "root").resolve()
     repo = root / "span"
     (repo / "slurm").mkdir(parents=True)
     for path in SCRIPTS:
-        (repo / "slurm" / path.name).write_text(
-            text_of(path).replace(SCRATCH, str(root))
-        )
+        (repo / "slurm" / path.name).write_text(text_of(path).replace(BASE, str(root)))
     bin_dir = repo / ".venv" / "bin"
     bin_dir.mkdir(parents=True)
     tools = tmp_path / "tools"
@@ -416,6 +445,9 @@ def test_smoke_and_cpu_jobs_run_their_commands(tmp_path):
         ("train.sbatch", ["configs/ntp.yaml", "x", "--config", "other.yaml"]),
         ("train.sbatch", ["configs/ntp.yaml", "x", "--set", "data.root=/home/u"]),
         ("train.sbatch", ["configs/ntp.yaml", "x", "--set=data.root=/home/u"]),
+        ("train.sbatch", ["configs/ntp.yaml", "x", "--set", "data={root: /home/u}"]),
+        ("train.sbatch", ["configs/ntp.yaml", "x", "--set=data={root: /home/u}"]),
+        ("train.sbatch", ["configs/ntp.yaml", "x", "--set", "data.root.x=1"]),
         ("prepare_data.sbatch", ["--root", "/home/u"]),
         ("prepare_data.sbatch", ["--ro=/home/u"]),
         ("fit_scorer.sbatch", ["--root", "/home/u"]),
@@ -485,5 +517,112 @@ def test_setup_env_installs_uv_under_root_only(tmp_path):
     assert result.returncode == 0, result.stderr
     assert "uv sync --locked" in result.stdout
     assert (root / "bin" / "uv").is_file()
+    assert (root / "logs").is_dir()  # the Slurm log folder of every job script
     assert list(home.rglob("*")) == []
     assert not list(root.rglob("uv-receipt.json"))
+
+
+def test_train_sbatch_allows_other_data_keys(tmp_path):
+    repo, env = fake_della(tmp_path)
+    args = ["configs/ntp.yaml", "x", "--set", "data.bos_id=0", "--set=database=1"]
+    result = run_bash([str(repo / "slurm/train.sbatch"), *args], env, cwd=repo)
+    assert result.returncode == 0, result.stderr
+    assert "--set data.bos_id=0 --set=database=1" in result.stdout
+
+
+COMMIT = "0123456789abcdef0123456789abcdef01234567"
+
+
+def test_env_sh_reads_synced_commit(tmp_path):
+    repo, _ = fake_della(tmp_path)
+    command = ["-c", f"source {repo}/slurm/env.sh && env"]
+    (repo / ".span_git_commit").write_text(COMMIT + "\n")
+    result = run_bash(command, clean_env(SPAN_GIT_COMMIT="stale"))
+    assert result.returncode == 0, result.stderr
+    assert env_of(result)["SPAN_GIT_COMMIT"] == COMMIT
+    # No file (never synced, or a sync in progress): a value from the calling shell is dropped.
+    (repo / ".span_git_commit").unlink()
+    result = run_bash(command, clean_env(SPAN_GIT_COMMIT=COMMIT))
+    assert result.returncode == 0, result.stderr
+    assert "SPAN_GIT_COMMIT" not in env_of(result)
+
+
+# Fake ssh and rsync log their arguments and standard input; rsync also logs its file list.
+FAKE_SSH = (
+    'printf "ssh %s\\n" "$*" >> "$SYNC_LOG"; '
+    'if [ "$1" != -n ]; then cat > "$SYNC_LOG.stdin"; fi'
+)
+FAKE_RSYNC = r"""
+printf 'rsync %s\n' "$*" >> "$SYNC_LOG"
+for arg in "$@"; do
+    case $arg in --files-from=*) tr '\0' '\n' < "${arg#--files-from=}" > "$SYNC_LOG.files" ;; esac
+done
+"""
+
+
+def fake_mac(tmp_path) -> tuple[Path, dict, Path]:
+    """A git repository with slurm/sync.sh and one commit, and fake ssh and rsync."""
+    repo = tmp_path / "repo"
+    (repo / "slurm").mkdir(parents=True)
+    (repo / "slurm" / "sync.sh").write_text(text_of(SLURM / "sync.sh"))
+    (repo / "a b.txt").write_text("x\n")
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for name, body in [("ssh", FAKE_SSH), ("rsync", FAKE_RSYNC)]:
+        (tools / name).write_text(f"#!/bin/bash\n{body}\n")
+        (tools / name).chmod(0o755)
+    log = tmp_path / "log"
+    env = clean_env(SYNC_LOG=str(log), PATH=f"{tools}:{os.environ['PATH']}")
+    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+    for args in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "c"]):
+        subprocess.run([*git, *args], check=True, capture_output=True)
+    return repo, env, log
+
+
+def test_sync_copies_tracked_files_and_writes_commit(tmp_path):
+    repo, env, log = fake_mac(tmp_path)
+    (repo / "ignored").mkdir()  # a subdirectory: sync.sh copies from the top level
+    result = run_bash([str(repo / "slurm/sync.sh")], env, cwd=repo / "ignored")
+    assert result.returncode == 0, result.stderr
+    head = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    calls = log.read_text().splitlines()
+    assert [c.split()[0] for c in calls] == ["ssh", "rsync", "ssh"]
+    assert calls[0].startswith(f"ssh -n della mkdir -p -- {BASE}/span ")
+    assert f"rm -f -- {BASE}/span/.span_git_commit" in calls[0]
+    assert calls[1].endswith(f" ./ della:{BASE}/span/")
+    assert "--delete" not in calls[1]
+    assert (tmp_path / "log.files").read_text().splitlines() == [
+        "a b.txt",
+        "slurm/sync.sh",
+    ]
+    assert calls[2].startswith("ssh della ")
+    assert f"{BASE}/span/.span_git_commit" in calls[2]
+    assert (tmp_path / "log.stdin").read_text() == head + "\n"
+    assert head in result.stdout
+
+
+def test_sync_host_argument(tmp_path):
+    repo, env, log = fake_mac(tmp_path)
+    result = run_bash([str(repo / "slurm/sync.sh"), "della-gpu"], env, cwd=repo)
+    assert result.returncode == 0, result.stderr
+    assert f" ./ della-gpu:{BASE}/span/" in log.read_text()
+
+
+@pytest.mark.parametrize("change", ["modified", "staged", "untracked"])
+def test_sync_refuses_dirty_tree(tmp_path, change):
+    repo, env, log = fake_mac(tmp_path)
+    if change == "untracked":
+        (repo / "new.txt").write_text("y\n")
+    else:
+        (repo / "a b.txt").write_text("changed\n")
+    if change == "staged":
+        subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    result = run_bash([str(repo / "slurm/sync.sh")], env, cwd=repo)
+    assert result.returncode != 0
+    assert "commit" in result.stderr
+    assert not log.exists()

@@ -647,6 +647,51 @@ def test_eval_hook_called_at_fractions(tmp_path):
         assert got >= fraction
 
 
+def test_eval_peak_memory_excluded_from_training_counters(tmp_path, monkeypatch):
+    # Training peaks are read at the end of each step; after the eval hook the allocator's
+    # cache and peak stats are reset, so eval allocations never reach the budget counters.
+    calls = []
+    trainer = make_trainer(
+        tiny_config("tst"), tmp_path, eval_hook=lambda t: calls.append("hook")
+    )
+    monkeypatch.setattr(
+        torch.cuda, "synchronize", lambda device=None: calls.append("synchronize")
+    )
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: calls.append("empty_cache"))
+    monkeypatch.setattr(
+        torch.cuda,
+        "reset_peak_memory_stats",
+        lambda device=None: calls.append(("reset", device)),
+    )
+    trainer._evaluate()
+    assert calls == ["hook"]
+    calls.clear()
+    trainer.device = torch.device("cuda", 0)
+    trainer._evaluate()
+    assert calls == [
+        "hook",
+        "synchronize",
+        "empty_cache",
+        ("reset", torch.device("cuda", 0)),
+    ]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_eval_peak_memory_excluded_cuda(tmp_path):
+    big = 1 << 30
+
+    def hook(trainer):
+        x = torch.ones(big, dtype=torch.uint8, device=trainer.device)
+        del x
+
+    cfg = tiny_config("tst", training={"eval_compute_fractions": [0.25, 0.5]})
+    model = tiny_model(cfg, 0).cuda()
+    trainer = make_trainer(cfg, tmp_path, model=model, eval_hook=hook)
+    trainer.train()
+    assert 0 < trainer.budget.peak_memory_allocated < big
+    assert 0 < trainer.budget.peak_memory_reserved < big
+
+
 def _ddp_worker(rank, world_size, init_file, out_dir, result_path):
     import torch.distributed as dist
 
