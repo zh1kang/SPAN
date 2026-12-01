@@ -28,6 +28,7 @@ NAMES = {
     "download.sh",
     "prepare_data.sbatch",
     "fit_scorer.sbatch",
+    "partition_diagnostics.sbatch",
     "train.sbatch",
     "eval.sbatch",
     "smoke.sbatch",
@@ -276,7 +277,11 @@ def test_sbatch_headers():
         assert "--partition" not in options and "--qos" not in options, name
     assert minutes(sbatch_options(SLURM / "smoke.sbatch")["--time"]) <= 61
     assert minutes(sbatch_options(SLURM / "train.sbatch")["--time"]) <= 24 * 60
-    for name in ("prepare_data.sbatch", "fit_scorer.sbatch"):
+    for name in (
+        "prepare_data.sbatch",
+        "fit_scorer.sbatch",
+        "partition_diagnostics.sbatch",
+    ):
         options = sbatch_options(SLURM / name)
         assert "--gres" not in options and "--constraint" not in options, name
         for key in ("--cpus-per-task", "--mem", "--time"):
@@ -448,6 +453,8 @@ def test_smoke_and_cpu_jobs_run_their_commands(tmp_path):
     assert f"python scripts/prepare_data.py prepare --root {root}" in result.stdout
     result = run_bash([str(repo / "slurm/fit_scorer.sbatch")], env, cwd=repo)
     assert f"python scripts/fit_scorer.py --root {root}" in result.stdout
+    result = run_bash([str(repo / "slurm/partition_diagnostics.sbatch")], env, cwd=repo)
+    assert f"python scripts/partition_diagnostics.py --root {root}" in result.stdout
 
 
 @pytest.mark.parametrize(
@@ -466,6 +473,8 @@ def test_smoke_and_cpu_jobs_run_their_commands(tmp_path):
         ("prepare_data.sbatch", ["--ro=/home/u"]),
         ("fit_scorer.sbatch", ["--root", "/home/u"]),
         ("fit_scorer.sbatch", ["--r", "/home/u"]),
+        ("partition_diagnostics.sbatch", ["--root", "/home/u"]),
+        ("partition_diagnostics.sbatch", ["--ro=/home/u"]),
     ],
 )
 def test_job_scripts_refuse_options_they_set(tmp_path, name, args):
