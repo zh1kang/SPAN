@@ -1,0 +1,16 @@
+# Run-specific keys have no committed value: pass data.blocks_path and data.bos_id (and the
+# score keys for span arms) with scripts/train.py --set KEY=VALUE.
+# ntp_blocks_per_update 64 (65,536 source tokens per NTP update) is a starting point, not a
+# measured choice; set ntp_blocks_per_microbatch to fit GPU memory.
+arm: span_entropy
+seed: 0
+model:
+  max_context: 1024
+training:
+  ntp_blocks_per_update: 64
+  ntp_blocks_per_microbatch: 16
+span:
+  mean_group_size: 4
+  max_group_size: 8
+  threshold: budget
+  boundary_policy: causal_ngram_entropy

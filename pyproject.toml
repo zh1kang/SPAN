@@ -5,6 +5,7 @@ description = "Content-aware token superposition study"
 requires-python = ">=3.11"
 dependencies = [
     "numpy",
+    "pyyaml>=6.0.4",
     "torch",
 ]
 
