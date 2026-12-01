@@ -5,7 +5,9 @@ phase: pilot_arms
 bos_id: 0
 scorer_identity: 3285179852b99eb2c6f25c2ff30868a2e7ad7ad7c83c28d7f77912469e11f940
 lr_decision: pilot_lr/lr_decision.json
-set: {training.reference_source_tokens: 200000000}
+# ntp_blocks_per_microbatch 64 (no accumulation) is the largest size measured to fit on an
+# A100 80GB for NTP, TST-4, and Span-entropy (reports/throughput-18778691.json on Della).
+set: {training.reference_source_tokens: 200000000, training.ntp_blocks_per_microbatch: 64}
 runs:
   - {name: random_exact-s0, config: configs/random_exact.yaml, seed: 0, peak_lr: from_decision}
   - {name: span_entropy-s0, config: configs/span_entropy.yaml, seed: 0, peak_lr: from_decision}

@@ -4,7 +4,9 @@
 phase: pilot_lr
 bos_id: 0
 lr_decision: null
-set: {training.reference_source_tokens: 200000000}
+# ntp_blocks_per_microbatch 64 (no accumulation) is the largest size measured to fit on an
+# A100 80GB for NTP, TST-4, and Span-entropy (reports/throughput-18778691.json on Della).
+set: {training.reference_source_tokens: 200000000, training.ntp_blocks_per_microbatch: 64}
 runs:
   - {name: ntp-lr0.0003-s0, config: configs/ntp.yaml, seed: 0, set: {training.peak_lr: 0.0003}}
   - {name: ntp-lr0.0006-s0, config: configs/ntp.yaml, seed: 0, set: {training.peak_lr: 0.0006}}
