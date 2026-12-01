@@ -1,3 +1,30 @@
+from span.grouping.partition import (
+    RULES,
+    Partition,
+    QuantileTable,
+    causal_partition,
+    fixed_partition,
+)
 from span.grouping.pooling import group_ids_from_lengths, pool_embeddings
+from span.grouping.random_controls import (
+    derangement,
+    log_count_table,
+    random_exact_partition,
+    random_hist_partition,
+    span_shuffled_partition,
+)
 
-__all__ = ["group_ids_from_lengths", "pool_embeddings"]
+__all__ = [
+    "RULES",
+    "Partition",
+    "QuantileTable",
+    "causal_partition",
+    "derangement",
+    "fixed_partition",
+    "group_ids_from_lengths",
+    "log_count_table",
+    "pool_embeddings",
+    "random_exact_partition",
+    "random_hist_partition",
+    "span_shuffled_partition",
+]
