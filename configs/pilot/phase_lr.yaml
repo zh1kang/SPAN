@@ -1,6 +1,6 @@
-# Pilot LR check (SPAN.md section 8): NTP and TST-4 at three peak LRs, seed 0, 200M
-# NTP-reference source tokens, and NTP seed 1 at the reference LR 6e-4 for the seed-to-seed
-# noise floor. scripts/select_lr.py and scripts/pilot_gate.py read the dev NLL of these runs.
+# Pilot LR check (SPAN.md section 8): NTP and TST-4 at three peak LRs and the top-edge
+# extension 2.4e-3, seed 0, 200M NTP-reference source tokens, and NTP seed 1 at the reference
+# LR 6e-4 for the seed-to-seed noise floor. scripts/select_lr.py and scripts/pilot_gate.py read the dev NLL of these runs.
 phase: pilot_lr
 bos_id: 0
 lr_decision: null
@@ -11,7 +11,9 @@ runs:
   - {name: ntp-lr0.0003-s0, config: configs/ntp.yaml, seed: 0, set: {training.peak_lr: 0.0003}}
   - {name: ntp-lr0.0006-s0, config: configs/ntp.yaml, seed: 0, set: {training.peak_lr: 0.0006}}
   - {name: ntp-lr0.0012-s0, config: configs/ntp.yaml, seed: 0, set: {training.peak_lr: 0.0012}}
+  - {name: ntp-lr0.0024-s0, config: configs/ntp.yaml, seed: 0, set: {training.peak_lr: 0.0024}}
   - {name: tst-lr0.0003-s0, config: configs/tst_fixed.yaml, seed: 0, set: {training.peak_lr: 0.0003}}
   - {name: tst-lr0.0006-s0, config: configs/tst_fixed.yaml, seed: 0, set: {training.peak_lr: 0.0006}}
   - {name: tst-lr0.0012-s0, config: configs/tst_fixed.yaml, seed: 0, set: {training.peak_lr: 0.0012}}
+  - {name: tst-lr0.0024-s0, config: configs/tst_fixed.yaml, seed: 0, set: {training.peak_lr: 0.0024}}
   - {name: ntp-lr0.0006-s1, config: configs/ntp.yaml, seed: 1, set: {training.peak_lr: 0.0006}}

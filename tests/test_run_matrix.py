@@ -21,7 +21,8 @@ from span.training.config import dump_resolved, load_config
 REPO = Path(__file__).resolve().parents[1]
 PHASE_LR = REPO / "configs/pilot/phase_lr.yaml"
 PHASE_ARMS = REPO / "configs/pilot/phase_arms.yaml"
-LRS = {0.0003, 0.0006, 0.0012}
+N_LR_RUNS = len(yaml.safe_load(PHASE_LR.read_text())["runs"])
+LRS = {0.0003, 0.0006, 0.0012, 0.0024}
 PILOT_TOKENS = 200000000
 
 
@@ -75,7 +76,7 @@ def test_committed_tables_plan(rm, base, scored_root):
     assert [r.name for r in runs] == [
         f"{arm}-lr{lr}-s0"
         for arm in ("ntp", "tst")
-        for lr in ("0.0003", "0.0006", "0.0012")
+        for lr in ("0.0003", "0.0006", "0.0012", "0.0024")
     ] + ["ntp-lr0.0006-s1"]
     assert {r.arm for r in runs} == {"ntp", "tst"}
     assert [(r.seed, r.peak_lr) for r in runs if r.seed != 0] == [(1, 0.0006)]
@@ -398,12 +399,12 @@ def submit(rm, table=PHASE_LR, *extra) -> int:
 def test_submit_records_ledger(rm, base, slurm):
     assert submit(rm, PHASE_LR, "--after-ok", "11", "12") == 0
     calls = sbatch_calls(slurm)
-    assert len(calls) == 7
+    assert len(calls) == N_LR_RUNS
     assert {cwd for cwd, _ in calls} == {str(REPO)}
     entries = ledger(base)
     planned = rm.plan(PHASE_LR, base / "runs", os.environ["SPAN_DATA_ROOT"])
     assert [e["name"] for e in entries] == [r.name for r in planned]
-    assert [e["job_id"] for e in entries] == [str(1001 + i) for i in range(7)]
+    assert [e["job_id"] for e in entries] == [str(1001 + i) for i in range(N_LR_RUNS)]
     assert [e["config_hash"] for e in entries] == [r.config_hash for r in planned]
     for entry, (_, args), run in zip(entries, calls, planned):
         assert entry["dependency"] == "afterok:11:12"
@@ -424,14 +425,16 @@ def test_submit_idempotent(rm, base, slurm):
     first = ledger(base)
     (slurm / "queue").write_text("".join(e["job_id"] + "\n" for e in first))
     assert submit(rm) == 0
-    assert len(sbatch_calls(slurm)) == 7 and ledger(base) == first
+    assert len(sbatch_calls(slurm)) == N_LR_RUNS and ledger(base) == first
     squeue_args = (slurm / "squeue.log").read_text().splitlines()
     assert squeue_args and all("--noheader --format=%i" in a for a in squeue_args)
 
     # Jobs gone, no manifests: every run is submitted again (train.py resumes or starts).
     (slurm / "queue").write_text("")
     assert submit(rm) == 0
-    assert len(sbatch_calls(slurm)) == 14 and len(ledger(base)) == 14
+    assert (
+        len(sbatch_calls(slurm)) == 2 * N_LR_RUNS and len(ledger(base)) == 2 * N_LR_RUNS
+    )
 
     # A complete run with the planned hash is skipped.
     planned = rm.plan(PHASE_LR, base / "runs", os.environ["SPAN_DATA_ROOT"])
@@ -441,8 +444,8 @@ def test_submit_idempotent(rm, base, slurm):
         json.dumps({"status": "complete", "config_hash": done.config_hash})
     )
     assert submit(rm) == 0
-    calls = sbatch_calls(slurm)[14:]
-    assert len(calls) == 6
+    calls = sbatch_calls(slurm)[2 * N_LR_RUNS :]
+    assert len(calls) == N_LR_RUNS - 1
     assert not any(f"pilot_lr/{done.name}" in args for _, args in calls)
 
 
@@ -458,7 +461,7 @@ def test_submit_resume_incomplete(rm, base, slurm, capsys):
     out = capsys.readouterr().out
     assert f"{run.name} " in out and "status=resume" in out
     assert submit(rm) == 0
-    assert len(sbatch_calls(slurm)) == 7
+    assert len(sbatch_calls(slurm)) == N_LR_RUNS
 
 
 @pytest.mark.parametrize("kind", ["manifest", "resolved"])
@@ -492,14 +495,14 @@ def test_submit_partial_failure(rm, base, slurm, monkeypatch):
     (slurm / "queue").write_text("1001\n1002\n")
     assert submit(rm) == 0
     names = [e["name"] for e in ledger(base)]
-    assert len(names) == 7 and len(set(names)) == 7
+    assert len(names) == N_LR_RUNS and len(set(names)) == N_LR_RUNS
 
 
 def test_submit_fails_closed_without_squeue(rm, base, slurm, monkeypatch):
     assert submit(rm) == 0
     monkeypatch.setenv("FAKE_SQUEUE_FAIL", "1")
     assert submit(rm) != 0
-    assert len(sbatch_calls(slurm)) == 7
+    assert len(sbatch_calls(slurm)) == N_LR_RUNS
 
 
 def test_submit_requires_span_runs(rm, base, slurm, monkeypatch, tmp_path):
@@ -528,7 +531,7 @@ def test_submit_requires_span_data_root(
     # The same folder through another spelling is accepted.
     monkeypatch.setenv("SPAN_DATA_ROOT", str(scored_root))
     assert submit(rm, PHASE_LR, "--data-root", f"{scored_root}/.") == 0
-    assert len(sbatch_calls(slurm)) == 7
+    assert len(sbatch_calls(slurm)) == N_LR_RUNS
 
 
 def test_local_needs_dry_run(rm, base, slurm):

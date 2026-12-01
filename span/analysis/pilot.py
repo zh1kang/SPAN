@@ -19,7 +19,9 @@ from span.training.trainer import METRICS_NAME
 
 # On Della, slurm/env.sh exports SPAN_BASE; every SPAN file is written below this folder.
 SPAN_BASE = Path("/scratch/gpfs/JORDANAT/caleb/span")
-LR_GRID = (0.0003, 0.0006, 0.0012)
+BASE_LR_GRID = (0.0003, 0.0006, 0.0012)
+# An edge of the grid holding a best LR is extended by a factor of 2, at most this many times.
+MAX_LR_EXTENSIONS = 2
 PILOT_REFERENCE_SOURCE_TOKENS = 200_000_000
 NOISE_FLOOR_UNKNOWN = "noise floor unknown"
 METRIC = "dev filtered nll, final periodic eval"
@@ -174,14 +176,49 @@ def _argmin(values: Mapping[float, float]) -> float:
     return min(sorted(values), key=lambda lr: values[lr])
 
 
-def select_lr(runs: Sequence[RunRecord], grid: Sequence[float] = LR_GRID) -> dict:
+def lr_grid(runs: Sequence[RunRecord]) -> list[float]:
+    """The pilot LR grid: BASE_LR_GRID and the peak_lr of every ntp or tst seed 0 run.
+
+    A peak_lr outside the base grid must be an edge extension: the lower edge divided by 2**k
+    or the upper edge times 2**k, with k = 1, 2, ... and no step left out. More than
+    MAX_LR_EXTENSIONS extensions, or any other peak_lr, raises ValueError.
+    """
+    low, high = BASE_LR_GRID[0], BASE_LR_GRID[-1]
+    ladder = [
+        *(low / 2**k for k in range(MAX_LR_EXTENSIONS, 0, -1)),
+        *BASE_LR_GRID,
+        *(high * 2**k for k in range(1, MAX_LR_EXTENSIONS + 1)),
+    ]
+    found = {run.peak_lr for run in runs if run.arm in ("ntp", "tst") and run.seed == 0}
+    for lr in sorted(found):
+        if lr not in ladder:
+            raise ValueError(
+                f"ntp or tst seed 0 run at peak_lr {lr}, which is not on the pilot LR "
+                f"grid {BASE_LR_GRID} or an edge extension (factor 2, at most "
+                f"{MAX_LR_EXTENSIONS}): {ladder}"
+            )
+    grid = sorted(found | set(BASE_LR_GRID))
+    if grid != ladder[ladder.index(grid[0]) : ladder.index(grid[-1]) + 1]:
+        raise ValueError(
+            f"pilot LR grid {grid} leaves out an extension step of {ladder}"
+        )
+    if len(grid) - len(BASE_LR_GRID) > MAX_LR_EXTENSIONS:
+        raise ValueError(
+            f"pilot LR grid {grid} has more than {MAX_LR_EXTENSIONS} edge extensions"
+        )
+    return grid
+
+
+def select_lr(runs: Sequence[RunRecord]) -> dict:
     """The SPAN.md section 8 decision from ntp and tst seed 0 runs at each grid LR.
 
-    Noise floor: the largest |nll(ntp seed 0) - nll(ntp seed 1)| over grid LRs with both seeds;
-    with none, "noise floor unknown" and strict best (delta 0). Missing, incomplete, or
-    duplicate inputs raise ValueError naming the run.
+    The grid is lr_grid(runs). While the best LR of ntp or tst is at an edge of the grid and
+    fewer than MAX_LR_EXTENSIONS extensions exist, no decision is made: ValueError names the
+    LRs to run next. Noise floor: the largest |nll(ntp seed 0) - nll(ntp seed 1)| over grid
+    LRs with both seeds; with none, "noise floor unknown" and strict best (delta 0). Missing,
+    incomplete, or duplicate inputs raise ValueError naming the run.
     """
-    grid = sorted(float(lr) for lr in grid)
+    grid = lr_grid(runs)
     chosen: dict[tuple[str, int, float], RunRecord] = {}
     for run in runs:
         if run.arm not in ("ntp", "tst") or run.peak_lr not in grid:
@@ -201,13 +238,30 @@ def select_lr(runs: Sequence[RunRecord], grid: Sequence[float] = LR_GRID) -> dic
     nll = {key: final_dev_nll(run) for key, run in chosen.items()}
     curves = {arm: {lr: nll[(arm, 0, lr)] for lr in grid} for arm in ("ntp", "tst")}
     best = {arm: _argmin(curves[arm]) for arm in curves}
+    extensions = len(grid) - len(BASE_LR_GRID)
+    edges = sorted({best["ntp"], best["tst"]} & {grid[0], grid[-1]})
+    if edges and extensions < MAX_LR_EXTENSIONS:
+        nxt = [lr / 2 if lr == grid[0] else lr * 2 for lr in edges]
+        raise ValueError(
+            f"best LR at the grid edge {edges} (ntp {best['ntp']}, tst {best['tst']}) "
+            f"after {extensions} of {MAX_LR_EXTENSIONS} extensions: run ntp and tst seed 0 "
+            f"at peak_lr {nxt} first (SPAN.md section 8)"
+        )
     trace = [
-        f"inputs: {METRIC} of ntp and tst, seed 0, at peak_lr {grid}",
+        (
+            f"inputs: {METRIC} of ntp and tst, seed 0, at peak_lr {grid} "
+            f"(base grid {list(BASE_LR_GRID)}, {extensions} edge extensions)"
+        ),
         (
             f"best: ntp {best['ntp']} (nll {curves['ntp'][best['ntp']]}), "
             f"tst {best['tst']} (nll {curves['tst'][best['tst']]}); ties take the smaller LR"
         ),
     ]
+    if edges:
+        trace.append(
+            f"best LR at the grid edge {edges} after the maximum {MAX_LR_EXTENSIONS} "
+            "extensions; the rule selects on the full grid"
+        )
 
     pairs = []
     for lr in grid:

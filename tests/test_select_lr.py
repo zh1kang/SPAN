@@ -216,8 +216,8 @@ def test_shared_same_best(tmp_path):
 def test_split_unknown_floor(tmp_path):
     phase = lr_runs(
         tmp_path,
-        {0.0003: 3.10, 0.0006: 3.00, 0.0012: 3.05},
-        {0.0003: 3.00, 0.0006: 2.95, 0.0012: 2.90},
+        {0.0003: 3.10, 0.0006: 3.00, 0.0012: 3.05, 0.0024: 3.10},
+        {0.0003: 3.00, 0.0006: 2.95, 0.0012: 2.90, 0.0024: 2.95},
     )
     assert select(phase) == 0
     result = decision_of(phase)
@@ -234,11 +234,12 @@ def test_split_unknown_floor(tmp_path):
 
 
 def floor_runs(tmp_path, tst_gap: float) -> Path:
-    """pilot_lr as in configs/pilot/phase_lr.yaml: the grid runs and NTP seed 1 at 6e-4."""
+    """pilot_lr as in configs/pilot/phase_lr.yaml: the grid runs with the 2.4e-3 extension
+    and NTP seed 1 at 6e-4."""
     phase = lr_runs(
         tmp_path,
-        {0.0003: 3.10, 0.0006: 3.00, 0.0012: 3.05},
-        {0.0003: 3.00, 0.0006: 2.90 + tst_gap, 0.0012: 2.90},
+        {0.0003: 3.10, 0.0006: 3.00, 0.0012: 3.05, 0.0024: 3.10},
+        {0.0003: 3.00, 0.0006: 2.90 + tst_gap, 0.0012: 2.90, 0.0024: 3.00},
     )
     write_run(phase / "ntp-lr0.0006-s1", "ntp", 1, 0.0006, 3.02)
     return phase
@@ -277,8 +278,8 @@ def test_candidate_tie_break(tmp_path):
     # candidates, each with max gap 0.25 (exact in binary): the smaller LR wins.
     phase = lr_runs(
         tmp_path,
-        {0.0003: 3.5, 0.0006: 3.0, 0.0012: 3.25},
-        {0.0003: 3.5, 0.0006: 2.75, 0.0012: 2.5},
+        {0.0003: 3.5, 0.0006: 3.0, 0.0012: 3.25, 0.0024: 3.75},
+        {0.0003: 3.5, 0.0006: 2.75, 0.0012: 2.5, 0.0024: 3.0},
     )
     arms = tmp_path / "pilot_arms"
     write_run(arms / "ntp-s1", "ntp", 1, 0.0006, 3.5)
@@ -290,6 +291,88 @@ def test_candidate_tie_break(tmp_path):
         "ntp_lr": 0.0006,
         "grouped_lr": 0.0006,
     }
+
+
+@pytest.mark.parametrize(
+    "ntp, tst, nxt",
+    [
+        (
+            {0.0003: 3.1, 0.0006: 3.0, 0.0012: 2.9},
+            {0.0003: 3.0, 0.0006: 2.9, 0.0012: 2.95},
+            0.0024,
+        ),
+        (
+            {0.0003: 2.9, 0.0006: 3.0, 0.0012: 3.1},
+            {0.0003: 3.0, 0.0006: 2.9, 0.0012: 2.95},
+            0.00015,
+        ),
+        (
+            {0.0003: 3.1, 0.0006: 3.0, 0.0012: 3.05},
+            {0.0003: 3.0, 0.0006: 2.95, 0.0012: 2.9},
+            0.0024,
+        ),
+    ],
+)
+def test_edge_best_needs_extension(tmp_path, capsys, ntp, tst, nxt):
+    phase = lr_runs(tmp_path, ntp, tst)
+    assert select(phase) != 0
+    err = capsys.readouterr().err
+    assert "grid edge" in err and f"[{nxt}]" in err
+    assert not (phase / "lr_decision.json").exists()
+
+
+def test_extension_joins_grid(tmp_path):
+    # NTP best at the old top edge 0.0012 becomes interior with the 0.0024 runs.
+    phase = lr_runs(
+        tmp_path,
+        {0.0003: 3.1, 0.0006: 3.0, 0.0012: 2.9, 0.0024: 2.95},
+        {0.0003: 3.0, 0.0006: 2.9, 0.0012: 2.85, 0.0024: 2.95},
+    )
+    assert select(phase) == 0
+    result = decision_of(phase)
+    assert result["grid"] == [0.0003, 0.0006, 0.0012, 0.0024]
+    assert len(result["inputs"]) == 8
+    assert result["decision"] == {
+        "mode": "shared",
+        "ntp_lr": 0.0012,
+        "grouped_lr": 0.0012,
+    }
+
+
+def test_two_extensions_select_at_edge(tmp_path, capsys):
+    ntp = {0.0003: 3.4, 0.0006: 3.3, 0.0012: 3.2, 0.0024: 3.1}
+    tst = {0.0003: 3.3, 0.0006: 3.2, 0.0012: 3.1, 0.0024: 3.0}
+    phase = lr_runs(tmp_path, ntp, tst)
+    assert select(phase) != 0
+    assert "[0.0048]" in capsys.readouterr().err
+    write_run(phase / "ntp-lr0.0048-s0", "ntp", 0, 0.0048, 3.0)
+    write_run(phase / "tst-lr0.0048-s0", "tst", 0, 0.0048, 2.9)
+    assert select(phase) == 0
+    result = decision_of(phase)
+    assert result["grid"] == [0.0003, 0.0006, 0.0012, 0.0024, 0.0048]
+    assert result["decision"] == {
+        "mode": "shared",
+        "ntp_lr": 0.0048,
+        "grouped_lr": 0.0048,
+    }
+    assert any("maximum 2 extensions" in line for line in result["rule_trace"])
+
+
+@pytest.mark.parametrize(
+    "extra, message",
+    [
+        ((0.001,), "not on the pilot LR grid"),
+        ((0.0048,), "leaves out an extension step"),
+        ((0.0024, 0.0048, 0.00015), "more than 2 edge extensions"),
+    ],
+)
+def test_bad_lr_grid(tmp_path, capsys, extra, message):
+    ntp = {0.0003: 3.1, 0.0006: 3.0, 0.0012: 3.05} | {lr: 3.2 for lr in extra}
+    tst = {0.0003: 3.0, 0.0006: 2.9, 0.0012: 2.95} | {lr: 3.1 for lr in extra}
+    phase = lr_runs(tmp_path, ntp, tst)
+    assert select(phase) != 0
+    assert message in capsys.readouterr().err
+    assert not (phase / "lr_decision.json").exists()
 
 
 SIX = (

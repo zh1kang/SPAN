@@ -414,6 +414,8 @@ The reference budget is the NTP source-token count: about 1B for main runs and 2
 
 **Pilot LR check.** At the pilot budget with seed 0, run NTP and TST-4 at peak LR 3e-4, 6e-4, and 1.2e-3. Select on development NLL only, never on test data. If one LR is best for both, or within the NTP seed-to-seed noise floor of best for both, every arm uses it. Otherwise NTP uses its best LR and every grouped arm uses TST-4's best LR.
 
+*Captain amendment, made after the base-grid runs and before the LR selection ran:* if either arm's best LR is at an edge of the grid, extend that edge by a factor of 2 (2.4e-3 above, 1.5e-4 below) for both NTP and TST-4 at seed 0, with at most two extensions in total. Then select on the full grid with the rule above. `scripts/select_lr.py` makes no decision while a best LR is at an edge and fewer than two extensions exist.
+
 Use gradient accumulation and batch sizing to achieve a consistent valid transformer-position budget per optimizer update in the primary compute-matched panel: in the grouped phase at mean size 4, each update holds four times as many 1,024-token blocks as an NTP update, at 256 positions each. Log source-token batch sizes, because grouping increases raw tokens per update. Do not imply that all three constraints (raw tokens, latent positions, updates) are automatically satisfied across different resolutions.
 
 Use learning-rate warmup and decay tied to the shared compute counter for the compute-matched panel. For the faithful TST reproduction, use its documented step-based schedule (Section 6.1). Save model/optimizer/scaler state, data cursor, RNG states, scorer identity, and cumulative compute in every checkpoint. Ensure resumed execution preserves data ordering and exact accounting.
