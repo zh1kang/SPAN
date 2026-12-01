@@ -5,7 +5,7 @@
 # paths of every job script point), installs uv into $ROOT/bin if it is not on PATH (no shell
 # rc file is changed), runs `uv sync --locked` into $SPAN_VENV, and checks that the node's
 # NVIDIA driver supports the CUDA version torch was built for (GPU jobs check it again at start,
-# because login nodes usually have no nvidia-smi).
+# because login nodes have no NVIDIA driver).
 set -euo pipefail
 
 print_cuda_pin_steps() {
@@ -55,8 +55,9 @@ main() {
         print_cuda_pin_steps
         return 1
     fi
-    if ! command -v nvidia-smi >/dev/null 2>&1; then
-        echo "environment ready: $SPAN_VENV (torch CUDA $torch_cuda). nvidia-smi is not on" \
+    # Della login nodes have nvidia-smi but no driver, so `nvidia-smi -L` fails there.
+    if ! command -v nvidia-smi >/dev/null 2>&1 || ! nvidia-smi -L >/dev/null 2>&1; then
+        echo "environment ready: $SPAN_VENV (torch CUDA $torch_cuda). No NVIDIA driver on" \
             "this node; train.sbatch, eval.sbatch, and smoke.sbatch check the driver at start."
         return 0
     fi

@@ -125,7 +125,9 @@ cuda_version_ok() {
 }
 
 # span_check_cuda: the NVIDIA driver of this node supports the CUDA version of $SPAN_VENV's
-# torch. GPU job scripts call it before Python runs; setup_env.sh calls it where nvidia-smi is.
+# torch. GPU job scripts call it before Python runs; setup_env.sh calls it where a driver answers
+# nvidia-smi. The nvidia-smi header names the driver's CUDA version "CUDA Version" or, from
+# driver 615 on, "CUDA UMD Version".
 span_check_cuda() {
     local driver torch_cuda
     torch_cuda=$("$SPAN_VENV/bin/python" -c 'import torch; print(torch.version.cuda or "")') ||
@@ -138,7 +140,8 @@ span_check_cuda() {
         echo "env.sh: nvidia-smi is not on this node; cannot check the driver for torch CUDA $torch_cuda" >&2
         return 1
     fi
-    driver=$(nvidia-smi | sed -n 's/.*CUDA Version: *\([0-9][0-9.]*\).*/\1/p' | head -n 1)
+    driver=$(nvidia-smi |
+        sed -n 's/.*CUDA \(UMD \)\{0,1\}Version: *\([0-9][0-9.]*\).*/\2/p' | head -n 1)
     if [ -z "$driver" ]; then
         echo "env.sh: no CUDA Version in the nvidia-smi header" >&2
         return 1

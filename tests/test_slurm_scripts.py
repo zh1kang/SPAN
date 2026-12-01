@@ -340,14 +340,26 @@ def test_job_scripts_need_env_sh(tmp_path, name):
 
 
 # The venv Python prints its arguments, or the torch CUDA build for `python -c ...`; nvidia-smi
-# prints a header line with the driver's CUDA version.
+# prints a header line with the driver's CUDA version. FAKE_SMI_UMD=1 gives the header of
+# driver 615.71.10 (Della A100 nodes), which names it "CUDA UMD Version"; FAKE_SMI_FAIL=1 fails
+# like nvidia-smi on a Della login node, which has the program but no driver.
+SMI_HEADER_550 = "| NVIDIA-SMI 550.54 Driver Version: 550.54 CUDA Version: ${FAKE_DRIVER_CUDA:-12.4} |"
+SMI_HEADER_615 = (
+    "| NVIDIA-SMI 615.71.10              KMD Version: 615.71.10     "
+    "CUDA UMD Version: ${FAKE_DRIVER_CUDA:-13.4}     |"
+)
+SMI_NO_DRIVER = (
+    "NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver. "
+    "Make sure that the latest NVIDIA driver is installed and running."
+)
 FAKE_PYTHON = (
     'if [ "$1" = -c ]; then echo "${FAKE_TORCH_CUDA:-12.1}"; else echo "python $*"; fi'
 )
-FAKE_NVIDIA_SMI = (
-    'echo "| NVIDIA-SMI 550.54 Driver Version: 550.54 '
-    'CUDA Version: ${FAKE_DRIVER_CUDA:-12.4} |"'
-)
+FAKE_NVIDIA_SMI = f"""
+if [ -n "${{FAKE_SMI_FAIL:-}}" ]; then echo "{SMI_NO_DRIVER}"; exit 9; fi
+if [ "${{1:-}}" = -L ]; then echo "GPU 0: NVIDIA A100 80GB PCIe (UUID: GPU-0)"; exit 0; fi
+if [ -n "${{FAKE_SMI_UMD:-}}" ]; then echo "{SMI_HEADER_615}"; else echo "{SMI_HEADER_550}"; fi
+"""
 
 
 def fake_della(tmp_path) -> tuple[Path, dict]:
@@ -477,6 +489,53 @@ def test_gpu_jobs_check_driver_cuda(tmp_path, name):
     env["FAKE_DRIVER_CUDA"] = "12.4"
     result = run_bash([str(repo / "slurm" / name), *args.get(name, [])], env, cwd=repo)
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("name", ["train.sbatch", "eval.sbatch", "smoke.sbatch"])
+def test_gpu_jobs_read_cuda_umd_version_header(tmp_path, name):
+    # Driver 615.71.10 prints "CUDA UMD Version: 13.4" where older drivers print "CUDA Version:".
+    repo, env = fake_della(tmp_path)
+    args = {"train.sbatch": ["configs/ntp.yaml", "x"], "eval.sbatch": ["x", "test"]}
+    env = {**env, "FAKE_SMI_UMD": "1", "FAKE_TORCH_CUDA": "13.2"}
+    result = run_bash([str(repo / "slurm" / name), *args.get(name, [])], env, cwd=repo)
+    assert result.returncode == 0, result.stderr
+    assert "torch CUDA 13.2, driver CUDA 13.4" in result.stdout
+
+    env["FAKE_TORCH_CUDA"] = "13.5"
+    result = run_bash([str(repo / "slurm" / name), *args.get(name, [])], env, cwd=repo)
+    assert result.returncode != 0
+    assert "13.5" in result.stderr and "13.4" in result.stderr
+    assert "python scripts" not in result.stdout and "pytest" not in result.stdout
+
+
+@pytest.mark.parametrize("name", ["train.sbatch", "smoke.sbatch"])
+def test_gpu_jobs_fail_without_driver(tmp_path, name):
+    repo, env = fake_della(tmp_path)
+    args = {"train.sbatch": ["configs/ntp.yaml", "x"]}
+    env = {**env, "FAKE_SMI_FAIL": "1"}
+    result = run_bash([str(repo / "slurm" / name), *args.get(name, [])], env, cwd=repo)
+    assert result.returncode != 0
+    assert "python scripts" not in result.stdout and "pytest" not in result.stdout
+
+
+def test_setup_env_on_node_without_driver(tmp_path):
+    # Della login nodes have nvidia-smi but no driver: setup_env.sh must not fail there.
+    repo, env = fake_della(tmp_path)
+    tools = Path(env["PATH"].split(":")[0])
+    (tools / "uv").write_text('#!/bin/bash\necho "uv $*"\n')
+    (tools / "uv").chmod(0o755)
+    env = {"PATH": env["PATH"], "FAKE_SMI_FAIL": "1", "FAKE_TORCH_CUDA": "13.2"}
+    result = run_bash([str(repo / "slurm" / "setup_env.sh")], env, cwd=repo)
+    assert result.returncode == 0, result.stderr
+    assert "uv sync --locked" in result.stdout
+    assert "environment ready" in result.stdout and "13.2" in result.stdout
+    assert "pin" not in result.stderr
+
+    env.pop("FAKE_SMI_FAIL")
+    env["FAKE_SMI_UMD"] = "1"
+    result = run_bash([str(repo / "slurm" / "setup_env.sh")], env, cwd=repo)
+    assert result.returncode == 0, result.stderr
+    assert "torch CUDA 13.2, driver CUDA 13.4" in result.stdout
 
 
 # The receipt rule of astral.sh/uv/install.sh 0.13.10: UV_UNMANAGED_INSTALL or
