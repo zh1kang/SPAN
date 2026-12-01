@@ -16,7 +16,6 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.distributed as dist
-import yaml
 
 from span.data.pipeline import (
     check_tokenizer,
@@ -29,7 +28,14 @@ from span.data.pipeline import (
 from span.evaluation.language_modeling import make_eval_hook
 from span.grouping import QuantileTable
 from span.model import Transformer
-from span.training.config import RunConfig, dump_resolved, load_config, score_signal
+from span.training.config import (
+    RunConfig,
+    dump_resolved,
+    load_config,
+    overrides_from_items,
+    parse_set_item,
+    score_signal,
+)
 from span.training.manifest import (
     git_state,
     hardware,
@@ -41,25 +47,13 @@ from span.training.trainer import CHECKPOINT_NAME, BlockScores, Trainer
 
 
 def _parse_set(item: str) -> tuple[list[str], object]:
-    key, sep, value = item.partition("=")
-    if not sep or not key:
-        raise argparse.ArgumentTypeError(f"expected KEY=VALUE, got {item!r}")
-    return key.split("."), yaml.safe_load(value)
+    try:
+        return parse_set_item(item)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
 
 
-def _overrides(items: list[tuple[list[str], object]]) -> dict:
-    out: dict = {}
-    for path, value in items:
-        node = out
-        for part in path[:-1]:
-            if part in node and not isinstance(node[part], dict):
-                raise ValueError(f"--set {'.'.join(path)} conflicts with another --set")
-            node = node.setdefault(part, {})
-        # A later section value (data={...}) would drop the keys set in it before.
-        if path[-1] in node and isinstance(node[path[-1]], dict):
-            raise ValueError(f"--set {'.'.join(path)} conflicts with another --set")
-        node[path[-1]] = value
-    return out
+_overrides = overrides_from_items
 
 
 def run(
@@ -176,7 +170,7 @@ def main(argv: list[str] | None = None) -> None:
         parser.exit(2, refusal)
     if args.max_steps is not None and args.max_steps < 1:
         parser.error("--max-steps must be >= 1")
-    cfg = load_config(args.config, _overrides(args.set))
+    cfg = load_config(args.config, overrides_from_items(args.set))
 
     if int(os.environ.get("WORLD_SIZE", "1")) > 1:
         dist.init_process_group("nccl" if torch.cuda.is_available() else "gloo")

@@ -1,0 +1,13 @@
+# Pilot arms (SPAN.md section 9 run plan) at the LRs of pilot_lr/lr_decision.json: the second
+# NTP seed for the noise floor at ntp_lr, and the grouped arms at grouped_lr. scorer_identity
+# is the scorer_hash of the Della score cache.
+phase: pilot_arms
+bos_id: 0
+scorer_identity: 3285179852b99eb2c6f25c2ff30868a2e7ad7ad7c83c28d7f77912469e11f940
+lr_decision: pilot_lr/lr_decision.json
+set: {training.reference_source_tokens: 200000000}
+runs:
+  - {name: ntp-s1, config: configs/ntp.yaml, seed: 1, peak_lr: from_decision}
+  - {name: random_exact-s0, config: configs/random_exact.yaml, seed: 0, peak_lr: from_decision}
+  - {name: span_entropy-s0, config: configs/span_entropy.yaml, seed: 0, peak_lr: from_decision}
+  - {name: span_shuffled-s0, config: configs/span_shuffled.yaml, seed: 0, peak_lr: from_decision}

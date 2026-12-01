@@ -7,7 +7,7 @@ import math
 import re
 import types
 import typing
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -344,6 +344,33 @@ def _merge(base: dict, update: Mapping) -> dict:
             out[key] = _merge(out[key], value)
         else:
             out[key] = value
+    return out
+
+
+def parse_set_item(text: str) -> tuple[list[str], object]:
+    """KEY=VALUE of a --set option: (key path, YAML value). ValueError without KEY=."""
+    key, sep, value = text.partition("=")
+    if not sep or not key:
+        raise ValueError(f"expected KEY=VALUE, got {text!r}")
+    return key.split("."), yaml.safe_load(value)
+
+
+def overrides_from_items(items: Iterable[tuple[list[str], object]]) -> dict:
+    """Nested overrides from parse_set_item results; a later item wins for the same key.
+
+    A section value (data={...}) after a key inside that section is refused, because it would
+    drop the key; so is a key below a non-mapping value.
+    """
+    out: dict = {}
+    for path, value in items:
+        node = out
+        for part in path[:-1]:
+            if part in node and not isinstance(node[part], dict):
+                raise ValueError(f"--set {'.'.join(path)} conflicts with another --set")
+            node = node.setdefault(part, {})
+        if path[-1] in node and isinstance(node[path[-1]], dict):
+            raise ValueError(f"--set {'.'.join(path)} conflicts with another --set")
+        node[path[-1]] = value
     return out
 
 

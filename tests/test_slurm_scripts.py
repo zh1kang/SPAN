@@ -32,6 +32,7 @@ NAMES = {
     "train.sbatch",
     "eval.sbatch",
     "smoke.sbatch",
+    "throughput.sbatch",
     "sync.sh",
 }
 SYSTEM_PATHS = {"/usr/bin/env", "/bin/bash", "/dev/null"}
@@ -270,12 +271,14 @@ def minutes(value: str) -> float:
 
 
 def test_sbatch_headers():
-    for name in ("train.sbatch", "eval.sbatch", "smoke.sbatch"):
+    for name in ("train.sbatch", "eval.sbatch", "smoke.sbatch", "throughput.sbatch"):
         options = sbatch_options(SLURM / name)
         assert options["--gres"] == "gpu:1", name
         assert options["--constraint"] == "nomig&gpu80", name
         assert "--partition" not in options and "--qos" not in options, name
     assert minutes(sbatch_options(SLURM / "smoke.sbatch")["--time"]) <= 61
+    # gpu-test by its time limit.
+    assert sbatch_options(SLURM / "throughput.sbatch")["--time"] == "01:00:00"
     assert minutes(sbatch_options(SLURM / "train.sbatch")["--time"]) <= 24 * 60
     for name in (
         "prepare_data.sbatch",
@@ -475,6 +478,10 @@ def test_smoke_and_cpu_jobs_run_their_commands(tmp_path):
         ("fit_scorer.sbatch", ["--r", "/home/u"]),
         ("partition_diagnostics.sbatch", ["--root", "/home/u"]),
         ("partition_diagnostics.sbatch", ["--ro=/home/u"]),
+        ("throughput.sbatch", ["--root", "/home/u"]),
+        ("throughput.sbatch", ["--config", "c.yaml", "--out=/home/u/t.json"]),
+        ("throughput.sbatch", ["--o", "/home/u/t.json"]),
+        ("throughput.sbatch", ["--set", "data.root=/home/u"]),
     ],
 )
 def test_job_scripts_refuse_options_they_set(tmp_path, name, args):
@@ -487,7 +494,10 @@ def test_job_scripts_refuse_options_they_set(tmp_path, name, args):
     assert "python scripts" not in result.stdout
 
 
-@pytest.mark.parametrize("name", ["train.sbatch", "eval.sbatch", "smoke.sbatch"])
+GPU_JOBS = ["train.sbatch", "eval.sbatch", "smoke.sbatch", "throughput.sbatch"]
+
+
+@pytest.mark.parametrize("name", GPU_JOBS)
 def test_gpu_jobs_check_driver_cuda(tmp_path, name):
     repo, env = fake_della(tmp_path)
     args = {"train.sbatch": ["configs/ntp.yaml", "x"], "eval.sbatch": ["x", "test"]}
@@ -502,7 +512,7 @@ def test_gpu_jobs_check_driver_cuda(tmp_path, name):
     assert result.returncode == 0, result.stderr
 
 
-@pytest.mark.parametrize("name", ["train.sbatch", "eval.sbatch", "smoke.sbatch"])
+@pytest.mark.parametrize("name", GPU_JOBS)
 def test_gpu_jobs_read_cuda_umd_version_header(tmp_path, name):
     # Driver 615.71.10 prints "CUDA UMD Version: 13.4" where older drivers print "CUDA Version:".
     repo, env = fake_della(tmp_path)
@@ -519,7 +529,7 @@ def test_gpu_jobs_read_cuda_umd_version_header(tmp_path, name):
     assert "python scripts" not in result.stdout and "pytest" not in result.stdout
 
 
-@pytest.mark.parametrize("name", ["train.sbatch", "smoke.sbatch"])
+@pytest.mark.parametrize("name", ["train.sbatch", "smoke.sbatch", "throughput.sbatch"])
 def test_gpu_jobs_fail_without_driver(tmp_path, name):
     repo, env = fake_della(tmp_path)
     args = {"train.sbatch": ["configs/ntp.yaml", "x"]}
@@ -527,6 +537,19 @@ def test_gpu_jobs_fail_without_driver(tmp_path, name):
     result = run_bash([str(repo / "slurm" / name), *args.get(name, [])], env, cwd=repo)
     assert result.returncode != 0
     assert "python scripts" not in result.stdout and "pytest" not in result.stdout
+
+
+def test_throughput_sbatch_arguments(tmp_path):
+    repo, env = fake_della(tmp_path)
+    root = repo.parent
+    args = ["--config", "configs/ntp.yaml", "--microbatches", "8", "16"]
+    result = run_bash([str(repo / "slurm/throughput.sbatch"), *args], env, cwd=repo)
+    assert result.returncode == 0, result.stderr
+    assert (
+        f"python scripts/throughput.py --root {root} --out {root}/reports/throughput-5.json "
+        "--config configs/ntp.yaml --microbatches 8 16"
+    ) in result.stdout
+    assert (root / "tmp").is_dir() and (root / "logs").is_dir()
 
 
 def test_setup_env_on_node_without_driver(tmp_path):
