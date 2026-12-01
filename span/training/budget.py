@@ -13,6 +13,12 @@ from span.model import TransformerConfig
 
 ATTENTION_MODES = ("causal", "full")
 PHASES = ("grouped", "singleton")
+_FLOAT_COUNTERS = (
+    "scorer_one_time_seconds",
+    "scorer_amortized_seconds",
+    "wall_time_s",
+    "input_time_s",
+)
 
 
 def _check_count(name: str, value, low: int = 0) -> int:
@@ -81,13 +87,34 @@ def total_compute(
     return tokens * train_flops_per_sequence(model_cfg, T) / _check_count("T", T, 1)
 
 
+@dataclass(frozen=True)
+class ScorerCost:
+    """Measured CPU-job cost of the n-gram scorer, from score_cache/index.json.
+
+    one_time: scorer fit plus calibration scoring. seconds_per_block: train-cache scoring time
+    per block of T tokens; a run is charged it for each block a grouped step partitions. The
+    n-gram scorer does no matmul work, so its cost is seconds and tokens, not FLOPs.
+    """
+
+    one_time_seconds: float
+    one_time_tokens: int
+    seconds_per_block: float
+    T: int
+
+    def __post_init__(self):
+        if self.one_time_seconds < 0 or self.seconds_per_block < 0:
+            raise ValueError("scorer seconds must be >= 0")
+        _check_count("one_time_tokens", self.one_time_tokens)
+        _check_count("T", self.T, 1)
+
+
 @dataclass
 class BudgetCounters:
     """Run counters (SPAN.md section 10). All are global over ranks.
 
     compute_flops is the shared counter for the LR schedule, the resolution switch, and compute
-    matching: backbone and output head only. Scorer cost has its own counters and never enters
-    compute_flops.
+    matching: backbone and output head only. Scorer cost has its own counters (measured CPU
+    seconds and tokens) and never enters compute_flops.
     """
 
     source_tokens: int = 0
@@ -100,8 +127,10 @@ class BudgetCounters:
     optimizer_steps: int = 0
     microbatches: int = 0
     compute_flops: int = 0
-    scorer_flops_one_time: int = 0
-    scorer_flops_amortized: int = 0
+    scorer_one_time_seconds: float = 0.0
+    scorer_one_time_tokens: int = 0
+    scorer_amortized_seconds: float = 0.0
+    scorer_amortized_tokens: int = 0
     wall_time_s: float = 0.0
     input_time_s: float = 0.0
     peak_memory_allocated: int = 0
@@ -180,12 +209,25 @@ class BudgetCounters:
         else:
             self.singleton_optimizer_steps += 1
 
-    def record_scorer_cost(self, one_time_flops: float, amortized_flops: float) -> None:
-        """Add scorer fit/calibration/cache cost; compute_flops is unchanged."""
-        if one_time_flops < 0 or amortized_flops < 0:
-            raise ValueError("scorer costs must be >= 0")
-        self.scorer_flops_one_time += round(one_time_flops)
-        self.scorer_flops_amortized += round(amortized_flops)
+    def record_scorer_cost(
+        self,
+        one_time_seconds: float,
+        one_time_tokens: int,
+        amortized_seconds: float,
+        amortized_tokens: int,
+    ) -> None:
+        """Add measured scorer cost (fit and calibration once; cache scoring per block used).
+
+        compute_flops is unchanged.
+        """
+        if one_time_seconds < 0 or amortized_seconds < 0:
+            raise ValueError("scorer seconds must be >= 0")
+        one_time_tokens = _check_count("one_time_tokens", one_time_tokens)
+        amortized_tokens = _check_count("amortized_tokens", amortized_tokens)
+        self.scorer_one_time_seconds += float(one_time_seconds)
+        self.scorer_one_time_tokens += one_time_tokens
+        self.scorer_amortized_seconds += float(amortized_seconds)
+        self.scorer_amortized_tokens += amortized_tokens
 
     def compute_fraction(self, total: float) -> float:
         if total <= 0:
@@ -215,7 +257,7 @@ class BudgetCounters:
             value = state[name]
             if name == "seen_blocks":
                 value = bytearray(value)
-            elif name in ("wall_time_s", "input_time_s"):
+            elif name in _FLOAT_COUNTERS:
                 value = float(value)
             else:
                 value = _check_count(name, value)

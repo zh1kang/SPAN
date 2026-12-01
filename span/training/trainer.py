@@ -5,7 +5,7 @@ import json
 import os
 import random
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from functools import partial
 from pathlib import Path
@@ -13,10 +13,10 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.distributed as dist
-import torch.nn.functional as F
 from torch.nn.parallel import DistributedDataParallel
 
 from span.data.blocks import BlockStream
+from span.evaluation import timing
 from span.grouping import (
     Partition,
     QuantileTable,
@@ -31,6 +31,7 @@ from span.grouping import (
 from span.model import Transformer
 from span.training.budget import (
     BudgetCounters,
+    ScorerCost,
     total_compute,
     train_flops_per_sequence,
 )
@@ -47,7 +48,8 @@ from span.training.resolution import ResolutionSchedule, cosine_lr
 
 CHECKPOINT_NAME = "checkpoint.pt"
 METRICS_NAME = "metrics.jsonl"
-CHECKPOINT_FORMAT = 1
+# 2: budget scorer counters are measured seconds and tokens; data identity in config_hash.
+CHECKPOINT_FORMAT = 2
 PAD_ID = 0
 
 # (global block indices [B], tokens [B, T], K, smax) -> Partition with exactly K groups per row.
@@ -246,6 +248,11 @@ class Trainer:
 
     Under torchrun (process group initialized) the model is wrapped in DDP; rank r takes the
     r-th contiguous slice of each update's global blocks and only rank 0 writes files.
+
+    data_identity (span.data.pipeline.data_identity) enters the config hash, so a resume needs
+    the same verified data; it is required for file-backed streams and is None only for
+    in-memory streams. scorer_cost (score arms) charges the measured scorer cost to the budget.
+    checkpoint_hook runs on rank 0 after each checkpoint is written (the run manifest).
     """
 
     def __init__(
@@ -258,6 +265,10 @@ class Trainer:
         hist_pool: np.ndarray | None = None,
         all_reduce: Callable[[torch.Tensor], torch.Tensor] | None = None,
         eval_hook: Callable[["Trainer"], None] | None = None,
+        *,
+        data_identity: Mapping[str, str] | None = None,
+        scorer_cost: ScorerCost | None = None,
+        checkpoint_hook: Callable[["Trainer"], None] | None = None,
     ):
         training = cfg.training
         self.T = training.source_block_size
@@ -280,6 +291,21 @@ class Trainer:
             )
         if (hist_pool is not None) != (cfg.arm == "random_hist"):
             raise ValueError("hist_pool is required for random_hist and only for it")
+        if scorer_cost is not None:
+            if scores is None:
+                raise ValueError("scorer_cost is only for arms with scores")
+            if scorer_cost.T != self.T:
+                raise ValueError(
+                    f"scorer_cost T={scorer_cost.T} differs from source_block_size={self.T}"
+                )
+        file_hash = stream.state_dict().get("file_hash")
+        if file_hash is not None:
+            if data_identity is None:
+                raise ValueError("a file-backed stream needs data_identity")
+            if data_identity.get("train_stream_sha256") != file_hash:
+                raise ValueError(
+                    "data_identity train_stream_sha256 does not match the stream's file hash"
+                )
 
         distributed = dist.is_available() and dist.is_initialized()
         self.rank = dist.get_rank() if distributed else 0
@@ -296,6 +322,7 @@ class Trainer:
         self.stream = stream
         self.out_dir = Path(out_dir)
         self.eval_hook = eval_hook
+        self.checkpoint_hook = checkpoint_hook
         self.device = next(model.parameters()).device
         if self.world_size > 1:
             device_ids = [self.device.index] if self.device.type == "cuda" else None
@@ -322,8 +349,15 @@ class Trainer:
         self.partition_policy = make_partition_policy(
             cfg.arm, cfg, cfg.seed, scores, hist_pool
         )
-        self.config_hash = config_hash(cfg)
+        self.data_identity = None if data_identity is None else dict(data_identity)
+        self.config_hash = config_hash(cfg, self.data_identity)
         self.scorer_identity = scores.identity if scores is not None else None
+        self.scorer_cost = scorer_cost
+        if scorer_cost is not None:
+            # Once per run: resume replaces the budget with the checkpoint's, which holds it.
+            self.budget.record_scorer_cost(
+                scorer_cost.one_time_seconds, scorer_cost.one_time_tokens, 0.0, 0
+            )
 
     @classmethod
     def resume(
@@ -336,9 +370,23 @@ class Trainer:
         hist_pool: np.ndarray | None = None,
         all_reduce: Callable[[torch.Tensor], torch.Tensor] | None = None,
         eval_hook: Callable[["Trainer"], None] | None = None,
+        *,
+        data_identity: Mapping[str, str] | None = None,
+        scorer_cost: ScorerCost | None = None,
+        checkpoint_hook: Callable[["Trainer"], None] | None = None,
     ) -> "Trainer":
         trainer = cls(
-            cfg, model, stream, out_dir, scores, hist_pool, all_reduce, eval_hook
+            cfg,
+            model,
+            stream,
+            out_dir,
+            scores,
+            hist_pool,
+            all_reduce,
+            eval_hook,
+            data_identity=data_identity,
+            scorer_cost=scorer_cost,
+            checkpoint_hook=checkpoint_hook,
         )
         trainer.load_checkpoint()
         return trainer
@@ -376,16 +424,23 @@ class Trainer:
         return batch.target_count
 
     def microbatch_nll(self, phase: str, batch: GroupBatch) -> torch.Tensor:
-        """FP32 summed nll of one microbatch. The model sees only ids/embeddings and positions."""
+        """FP32 summed nll of one microbatch. The model sees only ids/embeddings and positions.
+
+        The loss takes FP32 log-softmax in slices of loss_chunk_size positions, so no FP32 copy
+        of the full [B, P, V] logits exists.
+        """
         if phase == "singleton":
-            # Exact NTP: input_ids [BOS, x1..x(T-1)], default positions 0..T-1, plain CE.
+            # Exact NTP: input_ids [BOS, x1..x(T-1)], default positions 0..T-1, targets
+            # x1..xT as one-token groups, so the source-token loss is plain CE.
             with self._autocast():
                 logits = self.forward_model(input_ids=batch.input_ids[..., 0])
-            return F.cross_entropy(
-                logits.float().reshape(-1, logits.shape[-1]),
-                batch.target_ids[..., 0].reshape(-1),
-                reduction="sum",
+            nll, _ = group_loss(
+                logits,
+                batch.target_ids,
+                batch.target_mask,
+                self.cfg.training.loss_chunk_size,
             )
+            return nll
         embeds = pool_embeddings(
             self.model.embed_tokens.weight,
             batch.input_ids,
@@ -481,6 +536,11 @@ class Trainer:
                 phase=phase,
             )
         self.budget.record_step(phase)
+        if self.scorer_cost is not None and phase == "grouped":
+            # Only grouped steps read scores: charge cache scoring of the blocks partitioned.
+            self.budget.record_scorer_cost(
+                0.0, 0, n_update * self.scorer_cost.seconds_per_block, n_update * T
+            )
         metrics = StepMetrics(
             step=self.budget.optimizer_steps,
             phase=phase,
@@ -505,28 +565,52 @@ class Trainer:
                 torch.cuda.max_memory_reserved(self.device),
             )
         self.budget.input_time_s += input_time
+        timing.synchronize(self.device)  # wall time includes queued accelerator work
         self.budget.wall_time_s += time.perf_counter() - started
         if self.rank == 0:
             self._log(metrics)
         return metrics
 
     def _log(self, metrics: StepMetrics) -> None:
-        record = {
-            **asdict(metrics),
-            "compute_fraction": self.budget.compute_fraction(self.total_compute),
-            **self.budget.metrics(),
-        }
+        self.log_record(
+            {
+                "kind": "train",
+                **asdict(metrics),
+                "compute_fraction": self.budget.compute_fraction(self.total_compute),
+                **self.budget.metrics(),
+            }
+        )
+
+    def log_record(self, record: dict) -> None:
+        """Append one JSON line to out_dir/metrics.jsonl (rank 0 only).
+
+        Every record has "kind" and "step"; resume drops records of steps after the checkpoint.
+        """
+        if self.rank != 0:
+            return
+        if "kind" not in record or "step" not in record:
+            raise ValueError("a metrics record needs 'kind' and 'step'")
         self.out_dir.mkdir(parents=True, exist_ok=True)
         with open(self.out_dir / METRICS_NAME, "a") as handle:
             handle.write(json.dumps(record) + "\n")
 
-    def train(self) -> list[StepMetrics]:
-        """Step until the start-of-step compute fraction reaches 1 (overshoot < one step)."""
+    @property
+    def complete(self) -> bool:
+        """True once the start-of-step compute fraction has reached 1."""
+        return self.budget.compute_fraction(self.total_compute) >= 1.0
+
+    def train(self, max_steps: int | None = None) -> list[StepMetrics]:
+        """Step until the start-of-step compute fraction reaches 1 (overshoot < one step).
+
+        max_steps stops after that many steps of this call. The last step is checkpointed.
+        """
+        if max_steps is not None and max_steps < 1:
+            raise ValueError(f"max_steps must be >= 1, got {max_steps}")
         training = self.cfg.training
         results = []
         saved = True
         fraction = self.budget.compute_fraction(self.total_compute)
-        while fraction < 1.0:
+        while fraction < 1.0 and (max_steps is None or len(results) < max_steps):
             results.append(self.step())
             before, fraction = (
                 fraction,
@@ -559,13 +643,16 @@ class Trainer:
         }
 
     def save_checkpoint(self) -> None:
-        """Atomically write out_dir/checkpoint.pt (rank 0); other ranks wait for it."""
+        """Atomically write out_dir/checkpoint.pt (rank 0), then run checkpoint_hook there;
+        other ranks wait for both."""
         if self.rank == 0:
             self.out_dir.mkdir(parents=True, exist_ok=True)
             state = self._state()
             _write_atomic(
                 self.out_dir / CHECKPOINT_NAME, lambda handle: torch.save(state, handle)
             )
+            if self.checkpoint_hook is not None:
+                self.checkpoint_hook(self)
         if self.world_size > 1:
             dist.barrier()
 
@@ -597,7 +684,7 @@ class Trainer:
             self._truncate_metrics(state["step"])
 
     def _truncate_metrics(self, step: int) -> None:
-        """Drop metric lines of steps after the checkpoint; those steps run again."""
+        """Drop metric lines (train and eval) of steps after the checkpoint; they run again."""
         path = self.out_dir / METRICS_NAME
         if not path.exists():
             return

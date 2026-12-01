@@ -1,0 +1,489 @@
+"""Della scripts (SPAN.md 12.1): syntax, scratch-only paths, environment, and Slurm headers.
+
+No Slurm command runs here; scripts run under /bin/bash with a fake PATH where they must stop
+before any external command.
+"""
+
+import os
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from span.data.corpus import ROOT_ENV_VARS
+
+REPO = Path(__file__).resolve().parents[1]
+SLURM = REPO / "slurm"
+SCRATCH = "/scratch/gpfs/JORDANAT/caleb"
+BASH = "/bin/bash"
+SCRIPTS = sorted(p for p in SLURM.iterdir() if p.is_file())
+NAMES = {
+    "env.sh",
+    "setup_env.sh",
+    "check_cluster.sh",
+    "download.sh",
+    "prepare_data.sbatch",
+    "fit_scorer.sbatch",
+    "train.sbatch",
+    "eval.sbatch",
+    "smoke.sbatch",
+}
+SYSTEM_PATHS = {"/usr/bin/env", "/bin/bash", "/dev/null"}
+ENV_VARS = (
+    "HF_HOME",
+    "HF_HUB_CACHE",
+    "HF_XET_CACHE",
+    "HF_DATASETS_CACHE",
+    "TMPDIR",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_BIN_HOME",
+    "UV_PYTHON_BIN_DIR",
+    "PIP_CACHE_DIR",
+    "UV_CACHE_DIR",
+    "UV_PYTHON_INSTALL_DIR",
+    "CONDA_PKGS_DIRS",
+    "TORCH_HOME",
+    "TRITON_CACHE_DIR",
+    "TORCHINDUCTOR_CACHE_DIR",
+    "CUDA_CACHE_PATH",
+    "UV_PROJECT_ENVIRONMENT",
+    "SPAN_REPO",
+    "SPAN_VENV",
+    "SPAN_DATA_ROOT",
+    "SPAN_RUNS",
+    "SPAN_LOGS",
+)
+# An absolute path: "/" not preceded by a name, variable, URL, or path character.
+ABSOLUTE = re.compile(r"(?<![\w.$}~:/%-])/[\w.+%-]+(?:/[\w.+%-]*)*")
+
+
+def text_of(path: Path) -> str:
+    return path.read_text()
+
+
+def code_lines(path: Path) -> list[str]:
+    """Lines without full-line comments; #SBATCH and #! lines are kept."""
+    return [
+        line
+        for line in path.read_text().splitlines()
+        if not line.lstrip().startswith("#") or line.startswith(("#SBATCH", "#!"))
+    ]
+
+
+def run_bash(command: list[str], env: dict, cwd=REPO) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [BASH, *command], capture_output=True, text=True, env=env, cwd=cwd, check=False
+    )
+
+
+def clean_env(**extra) -> dict:
+    keep = {k: os.environ[k] for k in ("PATH", "HOME", "LANG") if k in os.environ}
+    return {**keep, **extra}
+
+
+def test_scripts_present():
+    assert {p.name for p in SCRIPTS} == NAMES
+
+
+@pytest.mark.parametrize("path", SCRIPTS, ids=lambda p: p.name)
+def test_bash_syntax(path):
+    result = run_bash(["-n", str(path)], clean_env())
+    assert result.returncode == 0, result.stderr
+
+
+def test_shellcheck():
+    if shutil.which("shellcheck") is None:
+        pytest.skip(
+            "shellcheck is not installed on this machine; bash -n covers syntax"
+        )
+    result = subprocess.run(
+        ["shellcheck", "-x", "-s", "bash", *map(str, SCRIPTS)],
+        capture_output=True,
+        text=True,
+        cwd=REPO,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout
+
+
+@pytest.mark.parametrize("path", SCRIPTS, ids=lambda p: p.name)
+def test_strict_mode(path):
+    text = text_of(path)
+    if path.name == "env.sh":
+        # Sourced into interactive shells too, where set -e would end the shell on any error.
+        assert not any("set -" in line for line in code_lines(path))
+    else:
+        assert text.startswith("#!/bin/bash\n")
+        assert "\nset -euo pipefail\n" in text
+
+
+@pytest.mark.parametrize("path", SCRIPTS, ids=lambda p: p.name)
+def test_no_paths_outside_scratch(path):
+    for line in code_lines(path):
+        for found in ABSOLUTE.findall(line):
+            assert found.startswith(SCRATCH) or found in SYSTEM_PATHS, (path.name, line)
+    text = "\n".join(code_lines(path))
+    for token in ("$HOME", "${HOME}", "~/", "/home/", ".bashrc", ".bash_profile"):
+        assert token not in text, (path.name, token)
+    # /tmp, .conda, .cache only as a subdirectory of a variable such as $ROOT.
+    for token in ("/tmp", ".conda", ".cache"):
+        for match in re.finditer(re.escape(token), text):
+            before = text[: match.start()]
+            assert re.search(r"\$\{?\w+\}?/?$", before), (path.name, token)
+
+
+def test_absolute_path_pattern():
+    line = (
+        'x=/etc/passwd y=$ROOT/tmp z=https://astral.sh/uv/install.sh "/scratch/gpfs/a"'
+    )
+    assert ABSOLUTE.findall(line) == ["/etc/passwd", "/scratch/gpfs/a"]
+
+
+def source_env(**extra) -> subprocess.CompletedProcess:
+    return run_bash(["-c", "source slurm/env.sh && env"], clean_env(**extra))
+
+
+def test_env_sh_exports_under_root():
+    existed = Path(SCRATCH).exists()
+    result = source_env()
+    assert result.returncode == 0, result.stderr
+    env = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    assert env["ROOT"] == SCRATCH
+    for var in ENV_VARS:
+        assert env[var] == SCRATCH or env[var].startswith(SCRATCH + "/"), var
+    for var, sub in ROOT_ENV_VARS.items():
+        assert env[var] == str(Path(SCRATCH) / sub), var
+    assert env["SPAN_REPO"] == f"{SCRATCH}/span"
+    assert env["SPAN_VENV"] == env["UV_PROJECT_ENVIRONMENT"] == f"{SCRATCH}/span/.venv"
+    assert env["SPAN_DATA_ROOT"] == SCRATCH
+    assert env["SPAN_RUNS"] == f"{SCRATCH}/runs"
+    assert env["SPAN_LOGS"] == f"{SCRATCH}/logs"
+    assert env["HF_HUB_OFFLINE"] == env["HF_DATASETS_OFFLINE"] == "1"
+    assert Path(SCRATCH).exists() == existed  # sourcing creates nothing
+
+
+def test_env_sh_accepts_subdirectory_root():
+    result = source_env(ROOT=f"{SCRATCH}/trial//./a")
+    assert result.returncode == 0, result.stderr
+    assert f"ROOT={SCRATCH}/trial/a\n" in result.stdout
+    assert f"TMPDIR={SCRATCH}/trial/a/tmp\n" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "root",
+    ["/tmp/x", f"{SCRATCH}/../x", f"{SCRATCH}x", "/scratch/gpfs/JORDANAT", "relative"],
+)
+def test_env_sh_refuses_other_root(root):
+    result = source_env(ROOT=root)
+    assert result.returncode != 0
+    assert "not" in result.stderr and SCRATCH in result.stderr
+    assert "HF_HOME=" not in result.stdout
+
+
+def test_env_sh_refuses_repo_symlink_outside_root(tmp_path):
+    # A root whose span/ links elsewhere; only the repo check can catch it. The scratch
+    # prefix is replaced by tmp_path through a copy of env.sh, so nothing outside tmp_path.
+    root = tmp_path / "root"
+    root.mkdir()
+    (tmp_path / "elsewhere").mkdir()
+    (root / "span").symlink_to(tmp_path / "elsewhere")
+    resolved = str(root.resolve())
+    script = tmp_path / "env.sh"
+    script.write_text(text_of(SLURM / "env.sh").replace(SCRATCH, resolved))
+    result = run_bash(["-c", f"source {script} && env"], clean_env(ROOT=resolved))
+    assert result.returncode != 0
+    assert "SPAN_REPO" in result.stderr
+
+
+def cuda_ok(driver: str, torch: str) -> int:
+    command = f"source slurm/env.sh && cuda_version_ok {driver} {torch}"
+    return run_bash(["-c", command], clean_env()).returncode
+
+
+@pytest.mark.parametrize(
+    "driver, torch, ok",
+    [
+        ("12.4", "12.1", True),
+        ("12.4", "13.0", False),
+        ("13.0", "13.0", True),
+        ("12.4", "12.4", True),
+        ("12.4", "12.6", False),
+        ("12.10", "12.9", True),
+        ("11.8", "12.1", False),
+    ],
+)
+def test_cuda_version_ok(driver, torch, ok):
+    assert (cuda_ok(driver, torch) == 0) == ok
+
+
+def sbatch_options(path: Path) -> dict[str, str]:
+    options = {}
+    for line in text_of(path).splitlines():
+        if line.startswith("#SBATCH "):
+            key, _, value = line.removeprefix("#SBATCH ").strip().partition("=")
+            options[key] = value.strip("'\"")
+    return options
+
+
+def minutes(value: str) -> float:
+    days, _, clock = value.rpartition("-")
+    parts = [int(p) for p in clock.split(":")]
+    hours, mins, secs = (
+        ([0] * (3 - len(parts)) + parts) if len(parts) > 1 else (0, parts[0], 0)
+    )
+    return int(days or 0) * 1440 + hours * 60 + mins + secs / 60
+
+
+def test_sbatch_headers():
+    for name in ("train.sbatch", "eval.sbatch", "smoke.sbatch"):
+        options = sbatch_options(SLURM / name)
+        assert options["--gres"] == "gpu:1", name
+        assert options["--constraint"] == "nomig&gpu80", name
+        assert "--partition" not in options and "--qos" not in options, name
+    assert minutes(sbatch_options(SLURM / "smoke.sbatch")["--time"]) <= 61
+    assert minutes(sbatch_options(SLURM / "train.sbatch")["--time"]) <= 24 * 60
+    for name in ("prepare_data.sbatch", "fit_scorer.sbatch"):
+        options = sbatch_options(SLURM / name)
+        assert "--gres" not in options and "--constraint" not in options, name
+        for key in ("--cpus-per-task", "--mem", "--time"):
+            assert key in options, (name, key)
+    for path in SLURM.glob("*.sbatch"):
+        options = sbatch_options(path)
+        assert "--job-name" in options, path.name
+        for key in ("--output", "--error"):
+            assert options[key].startswith(f"{SCRATCH}/logs/"), (path.name, key)
+            assert "%x-%j" in options[key], (path.name, key)
+        text = text_of(path)
+        assert '"$SLURM_SUBMIT_DIR/slurm/env.sh"' in text or "SLURM_SUBMIT_DIR" in text
+
+
+def test_smoke_runs_cli_e2e_on_cuda():
+    text = text_of(SLURM / "smoke.sbatch")
+    assert "SPAN_SMOKE_REQUIRE_CUDA=1" in text
+    assert "tests/test_cli_e2e.py" in text
+    assert '--basetemp="$ROOT/smoke/$SLURM_JOB_ID"' in text
+
+
+def test_check_cluster_read_only():
+    lines = code_lines(SLURM / "check_cluster.sh")
+    text = "\n".join(lines[1:])  # skip the #! line
+    for target in re.findall(r"\d?>>?\s*([^\s&|;]+)", text):
+        assert target == "/dev/null", target
+    for command in ("mkdir", "rm", "mv", "cp", "touch", "tee", "sbatch", "scancel"):
+        assert not re.search(rf"(^|[\s;|&(]){command}(\s|$)", text), command
+    for command in ("sinfo", "sacctmgr", "shownodes", "checkquota"):
+        assert command in text
+
+
+@pytest.mark.parametrize("name", ["setup_env.sh", "download.sh"])
+def test_login_only_scripts_refuse_in_job(tmp_path, name):
+    empty = tmp_path / "bin"
+    empty.mkdir()
+    before = sorted(tmp_path.rglob("*"))
+    result = run_bash(
+        [str(SLURM / name)], {"PATH": str(empty), "SLURM_JOB_ID": "17"}, cwd=tmp_path
+    )
+    assert result.returncode != 0
+    assert "SLURM_JOB_ID" in result.stderr
+    assert "command not found" not in result.stderr
+    assert sorted(tmp_path.rglob("*")) == before
+
+
+@pytest.mark.parametrize("name", sorted(p.name for p in SLURM.glob("*.sbatch")))
+def test_job_scripts_need_env_sh(tmp_path, name):
+    empty = tmp_path / "bin"
+    empty.mkdir()
+    result = run_bash(
+        [str(SLURM / name), "a", "b"],
+        {"PATH": str(empty), "SLURM_JOB_ID": "17", "SLURM_SUBMIT_DIR": str(tmp_path)},
+        cwd=tmp_path,
+    )
+    assert result.returncode != 0
+    assert "env.sh" in result.stderr
+    assert "command not found" not in result.stderr
+
+
+# The venv Python prints its arguments, or the torch CUDA build for `python -c ...`; nvidia-smi
+# prints a header line with the driver's CUDA version.
+FAKE_PYTHON = (
+    'if [ "$1" = -c ]; then echo "${FAKE_TORCH_CUDA:-12.1}"; else echo "python $*"; fi'
+)
+FAKE_NVIDIA_SMI = (
+    'echo "| NVIDIA-SMI 550.54 Driver Version: 550.54 '
+    'CUDA Version: ${FAKE_DRIVER_CUDA:-12.4} |"'
+)
+
+
+def fake_della(tmp_path) -> tuple[Path, dict]:
+    """A copy of slurm/ under ROOT=tmp/root/span with the scratch prefix replaced by ROOT, a fake
+    venv Python, and a fake nvidia-smi."""
+    root = (tmp_path / "root").resolve()
+    repo = root / "span"
+    (repo / "slurm").mkdir(parents=True)
+    for path in SCRIPTS:
+        (repo / "slurm" / path.name).write_text(
+            text_of(path).replace(SCRATCH, str(root))
+        )
+    bin_dir = repo / ".venv" / "bin"
+    bin_dir.mkdir(parents=True)
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for name, body in [
+        (bin_dir / "python", FAKE_PYTHON),
+        (tools / "nvidia-smi", FAKE_NVIDIA_SMI),
+    ]:
+        name.write_text(f"#!/bin/bash\n{body}\n")
+        name.chmod(0o755)
+    path = f"{tools}:{os.environ['PATH']}"
+    env = {"PATH": path, "SLURM_JOB_ID": "5", "SLURM_SUBMIT_DIR": str(repo)}
+    return repo, env
+
+
+def test_train_and_eval_sbatch_arguments(tmp_path):
+    repo, env = fake_della(tmp_path)
+    root = repo.parent
+    result = run_bash(
+        [
+            str(repo / "slurm/train.sbatch"),
+            "configs/ntp.yaml",
+            "ntp-s0",
+            "--set",
+            "seed=1",
+        ],
+        env,
+        cwd=repo,
+    )
+    assert result.returncode == 0, result.stderr
+    assert (
+        f"python scripts/train.py --config configs/ntp.yaml --out {root}/runs/ntp-s0 "
+        f"--set data.root={root} --set seed=1"
+    ) in result.stdout
+    assert (root / "logs").is_dir() and (root / "tmp").is_dir()
+
+    result = run_bash(
+        [str(repo / "slurm/eval.sbatch"), "ntp-s0", "test"], env, cwd=repo
+    )
+    assert result.returncode == 0, result.stderr
+    assert (
+        f"python scripts/evaluate.py --run {root}/runs/ntp-s0 --split test"
+        in result.stdout
+    )
+
+    for name in ("../escape", "", "."):
+        result = run_bash(
+            [str(repo / "slurm/train.sbatch"), "configs/ntp.yaml", name], env, cwd=repo
+        )
+        assert result.returncode != 0, name
+        assert "python" not in result.stdout, name
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "slurm").mkdir()
+    (other / "slurm" / "env.sh").write_text(text_of(repo / "slurm" / "env.sh"))
+    result = run_bash(
+        [str(repo / "slurm/train.sbatch"), "configs/ntp.yaml", "x"],
+        {**env, "SLURM_SUBMIT_DIR": str(other)},
+        cwd=other,
+    )
+    assert result.returncode != 0 and "SPAN_REPO" in result.stderr
+
+
+def test_smoke_and_cpu_jobs_run_their_commands(tmp_path):
+    repo, env = fake_della(tmp_path)
+    root = repo.parent
+    result = run_bash([str(repo / "slurm/smoke.sbatch")], env, cwd=repo)
+    assert result.returncode == 0, result.stderr
+    assert (
+        "python -m pytest -q -p no:cacheprovider tests/test_cli_e2e.py "
+        f"--basetemp={root}/smoke/5"
+    ) in result.stdout
+    result = run_bash([str(repo / "slurm/prepare_data.sbatch")], env, cwd=repo)
+    assert f"python scripts/prepare_data.py prepare --root {root}" in result.stdout
+    result = run_bash([str(repo / "slurm/fit_scorer.sbatch")], env, cwd=repo)
+    assert f"python scripts/fit_scorer.py --root {root}" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "name, args",
+    [
+        ("train.sbatch", ["configs/ntp.yaml", "x", "--out", "/home/u/r"]),
+        ("train.sbatch", ["configs/ntp.yaml", "x", "--out=/home/u/r"]),
+        ("train.sbatch", ["configs/ntp.yaml", "x", "--ou", "/home/u/r"]),
+        ("train.sbatch", ["configs/ntp.yaml", "x", "--config", "other.yaml"]),
+        ("train.sbatch", ["configs/ntp.yaml", "x", "--set", "data.root=/home/u"]),
+        ("train.sbatch", ["configs/ntp.yaml", "x", "--set=data.root=/home/u"]),
+        ("prepare_data.sbatch", ["--root", "/home/u"]),
+        ("prepare_data.sbatch", ["--ro=/home/u"]),
+        ("fit_scorer.sbatch", ["--root", "/home/u"]),
+        ("fit_scorer.sbatch", ["--r", "/home/u"]),
+    ],
+)
+def test_job_scripts_refuse_options_they_set(tmp_path, name, args):
+    # argparse keeps the last value and accepts unique prefixes, so a passed-through --out,
+    # --config, --root, or data.root would replace the scratch path the job script gives.
+    repo, env = fake_della(tmp_path)
+    result = run_bash([str(repo / "slurm" / name), *args], env, cwd=repo)
+    assert result.returncode != 0
+    assert "set by" in result.stderr
+    assert "python scripts" not in result.stdout
+
+
+@pytest.mark.parametrize("name", ["train.sbatch", "eval.sbatch", "smoke.sbatch"])
+def test_gpu_jobs_check_driver_cuda(tmp_path, name):
+    repo, env = fake_della(tmp_path)
+    args = {"train.sbatch": ["configs/ntp.yaml", "x"], "eval.sbatch": ["x", "test"]}
+    env = {**env, "FAKE_DRIVER_CUDA": "12.2", "FAKE_TORCH_CUDA": "12.4"}
+    result = run_bash([str(repo / "slurm" / name), *args.get(name, [])], env, cwd=repo)
+    assert result.returncode != 0
+    assert "12.4" in result.stderr and "12.2" in result.stderr
+    assert "python scripts" not in result.stdout and "pytest" not in result.stdout
+
+    env["FAKE_DRIVER_CUDA"] = "12.4"
+    result = run_bash([str(repo / "slurm" / name), *args.get(name, [])], env, cwd=repo)
+    assert result.returncode == 0, result.stderr
+
+
+# The receipt rule of astral.sh/uv/install.sh 0.13.10: UV_UNMANAGED_INSTALL or
+# UV_DISABLE_UPDATE=1 turns the receipt off; otherwise it goes to
+# ${XDG_CONFIG_HOME:-$HOME/.config}/uv. The fake installs a uv that prints its arguments.
+FAKE_UV_INSTALLER = r"""
+updater=1
+if [ "${UV_DISABLE_UPDATE:-0}" = 1 ] || [ -n "${UV_UNMANAGED_INSTALL:-}" ]; then updater=0; fi
+dir=${UV_INSTALL_DIR:-${UV_UNMANAGED_INSTALL:-${XDG_BIN_HOME:-$HOME/.local/bin}}}
+mkdir -p "$dir"
+printf '#!/bin/sh\necho "uv $*"\n' > "$dir/uv"
+chmod +x "$dir/uv"
+if [ "$updater" = 1 ]; then
+    mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/uv"
+    echo '{}' > "${XDG_CONFIG_HOME:-$HOME/.config}/uv/uv-receipt.json"
+fi
+"""
+
+
+def test_setup_env_installs_uv_under_root_only(tmp_path):
+    system = "/usr/bin:/bin"
+    if shutil.which("uv", path=system) is not None:
+        pytest.skip(f"uv is installed in {system}; setup_env.sh would not install it")
+    repo, env = fake_della(tmp_path)
+    root = repo.parent
+    tools = Path(env["PATH"].split(":")[0])
+    installer = tmp_path / "install.sh"
+    installer.write_text(FAKE_UV_INSTALLER)
+    (tools / "curl").write_text(f"#!/bin/bash\ncat {installer}\n")
+    (tools / "curl").chmod(0o755)
+    home = tmp_path / "home"
+    home.mkdir()
+    result = run_bash(
+        [str(repo / "slurm" / "setup_env.sh")],
+        {"PATH": f"{tools}:{system}", "HOME": str(home)},
+        cwd=repo,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "uv sync --locked" in result.stdout
+    assert (root / "bin" / "uv").is_file()
+    assert list(home.rglob("*")) == []
+    assert not list(root.rglob("uv-receipt.json"))

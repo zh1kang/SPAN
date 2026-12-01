@@ -1,5 +1,6 @@
-# Run-specific keys have no committed value: pass data.blocks_path and data.bos_id (and the
-# score keys for span arms) with scripts/train.py --set KEY=VALUE.
+# Run-specific keys have no committed value: pass data.root (the prepared root), data.bos_id,
+# and for score arms data.scorer_identity (scorer_hash of the score cache) with
+# scripts/train.py --set KEY=VALUE. Write floats as plain decimals, such as 0.0006.
 # ntp_blocks_per_update 64 (65,536 source tokens per NTP update) is a starting point, not a
 # measured choice; set ntp_blocks_per_microbatch to fit GPU memory.
 arm: tst
@@ -9,6 +10,7 @@ model:
 training:
   ntp_blocks_per_update: 64
   ntp_blocks_per_microbatch: 16
+  eval_compute_fractions: [0.25, 0.5, 0.75, 1.0]
 span:
   mean_group_size: 4
   max_group_size: 8

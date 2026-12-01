@@ -16,6 +16,8 @@ _EXPORTS = {
         "full_block_index",
         "open_blocks",
         "open_packed_stream",
+        "open_train_stream",
+        "scorer_cost",
         "window_bytes",
     ),
     "span.data.corpus": (
@@ -33,6 +35,14 @@ _EXPORTS = {
         "sha256_file",
     ),
     "span.data.tokenizer": ("BOS_ID", "EOS_ID", "load_tokenizer"),
+    "span.data.pipeline": (
+        "check_tokenizer",
+        "data_identity",
+        "load_train_scores",
+        "open_eval_split",
+        "open_train_stream",
+        "scorer_cost",
+    ),
 }
 _MODULE_OF = {name: module for module, names in _EXPORTS.items() for name in names}
 
@@ -54,12 +64,18 @@ __all__ = [
     "StreamExhaustedError",
     "check_all_disjoint",
     "check_disjoint",
+    "check_tokenizer",
     "configure_root_env",
+    "data_identity",
     "eval_windows",
     "full_block_index",
     "load_tokenizer",
+    "load_train_scores",
     "open_blocks",
+    "open_eval_split",
     "open_packed_stream",
+    "open_train_stream",
+    "scorer_cost",
     "sha256_file",
     "window_bytes",
 ]

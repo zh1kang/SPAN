@@ -201,10 +201,19 @@ def test_scorer_cost_excluded(tmp_path):
         phase="singleton",
     )
     before = (counters.compute_flops, counters.compute_fraction(1e9))
-    counters.record_scorer_cost(1e18, 1e15)
+    counters.record_scorer_cost(12.5, 4000, 0.75, 2048)
+    counters.record_scorer_cost(0.0, 0, 0.25, 1024)
     assert (counters.compute_flops, counters.compute_fraction(1e9)) == before
-    assert counters.scorer_flops_one_time == 10**18
-    assert counters.scorer_flops_amortized == 10**15
+    assert counters.scorer_one_time_seconds == 12.5
+    assert counters.scorer_one_time_tokens == 4000
+    assert counters.scorer_amortized_seconds == 1.0
+    assert counters.scorer_amortized_tokens == 3072
+    assert not any("scorer_flops" in name for name in counters.metrics())
+    for bad in [(-1.0, 0, 0.0, 0), (0.0, -1, 0.0, 0), (0.0, 0, -1.0, 0)]:
+        with pytest.raises(ValueError, match=">= 0"):
+            counters.record_scorer_cost(*bad)
+    with pytest.raises(TypeError):
+        counters.record_scorer_cost(0.0, 1.5, 0.0, 0)
 
     cfg = tiny_config("span_entropy")
     plain = make_trainer(cfg, tmp_path / "a")
@@ -212,7 +221,7 @@ def test_scorer_cost_excluded(tmp_path):
     for _ in range(5):
         plain.step()
         charged.step()
-    charged.budget.record_scorer_cost(1e18, 1e15)
+    charged.budget.record_scorer_cost(1e6, 10**12, 1e3, 10**9)
     for _ in range(3):
         a, b = plain.step(), charged.step()
         assert (a.phase, a.K, a.lr, a.progress) == (b.phase, b.K, b.lr, b.progress)
@@ -233,7 +242,7 @@ def test_counter_state_roundtrip():
         phase="grouped",
     )
     counters.record_step("grouped")
-    counters.record_scorer_cost(7, 3)
+    counters.record_scorer_cost(7.25, 3, 0.5, 16)
     counters.wall_time_s = 1.5
     counters.input_time_s = 0.25
 

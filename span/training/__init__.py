@@ -1,5 +1,6 @@
 from span.training.budget import (
     BudgetCounters,
+    ScorerCost,
     forward_flops,
     total_compute,
     train_flops_per_sequence,
@@ -12,6 +13,7 @@ from span.training.config import (
     config_hash,
     dump_resolved,
     load_config,
+    score_signal,
 )
 from span.training.objectives import (
     GroupBatch,
@@ -38,6 +40,7 @@ __all__ = [
     "GroupBatch",
     "ResolutionSchedule",
     "RunConfig",
+    "ScorerCost",
     "StepMetrics",
     "Trainer",
     "accumulate_gradients",
@@ -53,6 +56,7 @@ __all__ = [
     "make_partition_policy",
     "normalize_loss",
     "ntp_batch",
+    "score_signal",
     "total_compute",
     "train_flops_per_sequence",
     "wsd_lr",

@@ -9,6 +9,7 @@ import pytest
 import torch
 import torch.multiprocessing as mp
 import torch.nn.functional as F
+import torch.utils._pytree as pytree
 from conftest import (
     ARMS,
     BOS,
@@ -27,8 +28,10 @@ from conftest import (
     tiny_config,
     tiny_model,
 )
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from span.data import ArrayBlockStream, StreamExhaustedError
+from span.evaluation import timing
 from span.grouping import (
     causal_partition,
     derangement,
@@ -39,10 +42,16 @@ from span.grouping import (
     span_shuffled_partition,
 )
 from span.model import Transformer
-from span.training import build_group_batch, group_loss, group_loss_equal_weight
+from span.training import (
+    build_group_batch,
+    group_loss,
+    group_loss_equal_weight,
+    ntp_batch,
+)
 from span.training.budget import train_flops_per_sequence
 from span.training.trainer import (
     BlockScores,
+    Trainer,
     accumulate_gradients,
     make_partition_policy,
 )
@@ -89,14 +98,16 @@ def test_singleton_phase_is_exact_ntp(arm, tmp_path):
     loss = accumulate_gradients(
         batches, partial(trainer.microbatch_nll, "singleton"), trainer.microbatch_count
     )
-    assert torch.equal(loss, hand.detach())
+    # The trainer takes FP32 log-softmax in position slices; the sum order differs from
+    # F.cross_entropy, so equality is to float rounding.
+    torch.testing.assert_close(loss, hand.detach(), rtol=1e-6, atol=0)
     for got, want in zip(grads(trainer.model), grads(reference)):
-        assert torch.equal(got, want)
+        torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-8)
 
     trainer.model.zero_grad(set_to_none=True)
     metrics = trainer.step()
     assert (metrics.phase, metrics.K) == ("singleton", T)
-    assert metrics.loss == hand.item()
+    assert metrics.loss == pytest.approx(hand.item(), rel=1e-6, abs=0)
 
 
 @pytest.mark.parametrize("weighting", ["source_token", "equal_group"])
@@ -690,3 +701,120 @@ def test_ddp_gloo_two_ranks_match_single_process(tmp_path):
         single_budget.pop(key)
     assert ddp["budget"] == single_budget
     assert (tmp_path / "ddp" / "checkpoint.pt").exists()
+
+
+def test_chunked_singleton_equals_unchunked(tmp_path):
+    tokens = torch.from_numpy(block_tokens(3))
+    batch = ntp_batch(tokens, BOS)
+    results = []
+    for chunk in (3, None):
+        cfg = tiny_config("ntp", training={"loss_chunk_size": chunk})
+        trainer = make_trainer(cfg, tmp_path / str(chunk))
+        nll = trainer.microbatch_nll("singleton", batch)
+        nll.backward()
+        results.append((nll.detach(), grads(trainer.model)))
+    (chunked, chunked_grads), (whole, whole_grads) = results
+    torch.testing.assert_close(chunked, whole, rtol=1e-6, atol=0)
+    for a, b in zip(chunked_grads, whole_grads):
+        torch.testing.assert_close(a, b, rtol=1e-5, atol=1e-7)
+
+    # Singleton equals ordinary CE over [BOS, x1..x(T-1)] -> x1..xT (T targets per block).
+    reference = tiny_model(tiny_config("ntp"))
+    inputs = torch.cat([torch.full((3, 1), BOS), tokens[:, :-1]], dim=1)
+    logits = reference(input_ids=inputs)
+    ce = F.cross_entropy(logits.reshape(-1, V), tokens.reshape(-1), reduction="sum")
+    torch.testing.assert_close(chunked, ce.detach(), rtol=1e-6, atol=0)
+    assert int(batch.target_count) == 3 * T
+
+
+class _Float32Recorder(TorchDispatchMode):
+    """Record the element count of every float32 tensor an op returns."""
+
+    def __init__(self):
+        super().__init__()
+        self.numels = []
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        out = func(*args, **(kwargs or {}))
+        for tensor in pytree.tree_leaves(out):
+            if isinstance(tensor, torch.Tensor) and tensor.dtype == torch.float32:
+                self.numels.append(tensor.numel())
+        return out
+
+
+def test_singleton_loss_no_full_fp32_logits(tmp_path):
+    B, chunk = 3, 4
+    cfg = tiny_config("ntp", training={"loss_chunk_size": chunk})
+    trainer = make_trainer(cfg, tmp_path)
+    batch = ntp_batch(torch.from_numpy(block_tokens(B)), BOS)
+    logits = torch.randn(B, T, V, dtype=torch.bfloat16, requires_grad=True)
+    trainer.forward_model = lambda **kwargs: logits
+    full = B * T * V
+    saved = []
+
+    def pack(tensor):
+        if tensor.dtype == torch.float32:
+            saved.append(tensor.numel())
+        return tensor
+
+    recorder = _Float32Recorder()
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t), recorder:
+        nll = trainer.microbatch_nll("singleton", batch)
+        nll.backward()
+    assert recorder.numels, "the recorder saw no float32 tensor"
+    assert B * chunk * V in recorder.numels
+    assert full not in recorder.numels
+    assert full not in saved
+    assert logits.grad is not None and logits.grad.dtype == torch.bfloat16
+
+
+def test_step_synchronizes_before_end_time(tmp_path, monkeypatch):
+    trainer = make_trainer(tiny_config("tst"), tmp_path)
+    calls = []
+    monkeypatch.setattr(timing, "synchronize", lambda device: calls.append(device))
+    trainer.step()
+    assert calls == [trainer.device]
+
+
+def test_train_max_steps_then_continue(tmp_path):
+    cfg = tiny_config("tst")
+    uninterrupted = make_trainer(cfg, tmp_path / "a")
+    expected = [m.loss for m in uninterrupted.train()]
+
+    first = make_trainer(cfg, tmp_path / "b")
+    head = first.train(max_steps=3)
+    assert len(head) == 3
+    state = torch.load(tmp_path / "b" / "checkpoint.pt", weights_only=True)
+    assert state["step"] == 3
+    resumed = Trainer.resume(
+        cfg,
+        tiny_model(cfg, 99),
+        ArrayBlockStream(block_tokens()),
+        tmp_path / "b",
+        **arm_inputs("tst"),
+    )
+    tail = resumed.train()
+    assert [m.loss for m in head + tail] == expected
+    with pytest.raises(ValueError, match="max_steps"):
+        resumed.train(max_steps=0)
+
+
+def test_resume_rejects_other_data_identity(tmp_path):
+    cfg = tiny_config("tst")
+    identity = {"train_stream_sha256": "a" * 64, "tokenizer_hash": "b" * 64}
+    trainer = make_trainer(cfg, tmp_path, data_identity=identity)
+    trainer.step()
+    trainer.save_checkpoint()
+    resume = partial(
+        Trainer.resume,
+        cfg,
+        tiny_model(cfg),
+        ArrayBlockStream(block_tokens()),
+        tmp_path,
+        **arm_inputs("tst"),
+    )
+    with pytest.raises(ValueError, match="config hash"):
+        resume(data_identity={**identity, "tokenizer_hash": "c" * 64})
+    with pytest.raises(ValueError, match="config hash"):
+        resume()
+    assert resume(data_identity=dict(identity)).budget.optimizer_steps == 1

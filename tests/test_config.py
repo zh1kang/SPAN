@@ -1,13 +1,15 @@
 import dataclasses
 import importlib.util
 import json
+import re
+import shutil
 from pathlib import Path
 
-import numpy as np
 import pytest
 import yaml
-from conftest import config_dict, merge, tiny_config
+from conftest import config_dict, merge, root_config_dict, tiny_config
 
+from span.data.pipeline import data_identity
 from span.training.config import (
     ARMS,
     config_from_dict,
@@ -19,13 +21,7 @@ from span.training.config import (
 ROOT = Path(__file__).resolve().parents[1]
 CONFIGS = sorted((ROOT / "configs").glob("*.yaml"))
 RUN_DATA = {
-    "data": {
-        "blocks_path": "/data/blocks.npy",
-        "bos_id": 1,
-        "scores_path": "/data/scores.npy",
-        "quantile_table_path": "/data/table.npy",
-        "scorer_identity": "scorer-hash",
-    }
+    "data": {"root": "/data/root", "bos_id": 1, "scorer_identity": "scorer-hash"}
 }
 EXPECTED = {
     "ntp": ("ntp", 0.0),
@@ -36,11 +32,15 @@ EXPECTED = {
 }
 
 
-def load_train_script():
-    spec = importlib.util.spec_from_file_location("train", ROOT / "scripts/train.py")
+def load_script(name: str):
+    spec = importlib.util.spec_from_file_location(name, ROOT / f"scripts/{name}.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def load_train_script():
+    return load_script("train")
 
 
 def test_shipped_configs_present():
@@ -49,7 +49,7 @@ def test_shipped_configs_present():
 
 @pytest.mark.parametrize("path", CONFIGS, ids=lambda p: p.stem)
 def test_load_each_shipped_config(path):
-    with pytest.raises(ValueError, match="data.blocks_path"):
+    with pytest.raises(ValueError, match="data.root"):
         load_config(path)
     cfg = load_config(path, overrides=RUN_DATA)
     arm, fraction = EXPECTED[path.stem]
@@ -67,7 +67,9 @@ def test_load_each_shipped_config(path):
     assert training.grad_clip == 1.0
     assert training.warmup_compute_fraction == 0.02
     assert training.min_lr_ratio == 0.1
-    assert training.peak_lr == 6e-4
+    assert training.peak_lr == 0.0006
+    assert training.eval_compute_fractions == (0.25, 0.5, 0.75, 1.0)
+    assert training.loss_chunk_size == 128
     assert training.precision == "bf16"
     assert training.source_block_size == 1024
     assert training.reference_source_tokens == 1_000_000_000
@@ -98,7 +100,7 @@ def test_yaml_json_equivalent(tmp_path):
         ({"learning_rate": 1.0}, "learning_rate"),
         ({"training": {"lr": 1.0}}, "training.lr"),
         ({"span": {"mean_size": 4}}, "span.mean_size"),
-        ({"data": {"blocks": "x"}}, "data.blocks"),
+        ({"data": {"blocks_path": "x"}}, "data.blocks_path"),
     ],
 )
 def test_unknown_key_raises(update, path):
@@ -146,6 +148,7 @@ def _merge(update):
         ({"model": {"n_heads": 5}}, "model"),
         ({"model": {"d_model": "wide"}}, "model.d_model"),
         ({"data": {"bos_id": 64}}, "data.bos_id"),
+        ({"data": {"stream": "docs"}}, "data.stream"),
         ({"training": "fast"}, "training"),
     ],
 )
@@ -161,9 +164,14 @@ def test_arm_specific_requirements():
         config_from_dict(ntp)
     for arm in ("span_entropy", "span_shuffled"):
         content = config_dict(arm)
-        del content["data"]["scores_path"]
-        with pytest.raises(ValueError, match="^data.scores_path"):
+        del content["data"]["scorer_identity"]
+        with pytest.raises(ValueError, match="^data.scorer_identity"):
             config_from_dict(content)
+        # W5: score rows are indexed by train block row, so score arms need the block stream.
+        content = config_dict(arm, data={"stream": "packed"})
+        with pytest.raises(ValueError, match="^data.stream"):
+            config_from_dict(content)
+    assert tiny_config("tst", data={"stream": "packed"}).data.stream == "packed"
     content = config_dict("random_hist")
     del content["data"]["hist_pool_path"]
     with pytest.raises(ValueError, match="^data.hist_pool_path"):
@@ -218,8 +226,9 @@ ALTERNATIVES = {
     ("span", "loss_weighting"): "equal_group",
     ("span", "position_mode"): "end",
 }
-# span_entropy accepts only one boundary policy, so that field cannot change on its own.
-FIXED_BY_ARM = {("span", "boundary_policy")}
+# span_entropy accepts only one boundary policy and only the block stream, so those fields
+# cannot change on their own; data.stream is checked on a tst config below.
+FIXED_BY_ARM = {("span", "boundary_policy"), ("data", "stream")}
 
 
 def _changed(path, value):
@@ -240,41 +249,140 @@ def _changed(path, value):
     raise AssertionError(value)
 
 
+# Prepared-data locations; they never enter the hash (data identity hashes stand in for them).
+PATH_LEAVES = {("data", "root"), ("data", "hist_pool_path")}
+
+
+def _set_leaf(base, path, value):
+    content = json.loads(json.dumps(base))
+    node = content
+    for key in path[:-1]:
+        node = node[key]
+    node[path[-1]] = value
+    return content
+
+
 def test_hash_changes_with_any_field():
     cfg = tiny_config("span_entropy")
     base = json.loads(json.dumps(dataclasses.asdict(cfg)))
     base_hash = config_hash(cfg)
     assert config_hash(tiny_config("span_entropy")) == base_hash
-    leaves = [path for path, _ in _leaf_paths(base) if path not in FIXED_BY_ARM]
-    assert len(leaves) == 37
+    leaves = [
+        path for path, _ in _leaf_paths(base) if path not in FIXED_BY_ARM | PATH_LEAVES
+    ]
+    assert len(leaves) == 33
     for path, value in _leaf_paths(base):
         if path in FIXED_BY_ARM:
             continue
-        content = json.loads(json.dumps(base))
-        node = content
-        for key in path[:-1]:
-            node = node[key]
-        node[path[-1]] = _changed(path, value)
-        assert config_hash(config_from_dict(content)) != base_hash, path
+        changed = config_hash(
+            config_from_dict(_set_leaf(base, path, _changed(path, value)))
+        )
+        if path in PATH_LEAVES:
+            assert changed == base_hash, path
+        else:
+            assert changed != base_hash, path
+    # span_entropy needs the block stream, so data.stream changes on a tst config.
+    tst = json.loads(json.dumps(dataclasses.asdict(tiny_config("tst"))))
+    assert config_hash(
+        config_from_dict(_set_leaf(tst, ("data", "stream"), "packed"))
+    ) != (config_hash(config_from_dict(tst)))
 
 
-def test_train_cli_tiny(tmp_path, capsys):
+def test_hash_includes_data_identity():
+    cfg = tiny_config("span_entropy")
+    identity = {"train_stream_sha256": "a" * 64, "tokenizer_hash": "b" * 64}
+    assert config_hash(cfg, identity) != config_hash(cfg)
+    assert config_hash(cfg, identity) == config_hash(
+        cfg, dict(reversed(identity.items()))
+    )
+    for key in identity:
+        assert config_hash(cfg, {**identity, key: "c" * 64}) != config_hash(
+            cfg, identity
+        )
+
+
+def test_config_hash_path_independent(scored_root, tmp_path):
+    copy_a = tmp_path / "a" / "root"
+    copy_b = tmp_path / "elsewhere" / "deeper" / "root"
+    shutil.copytree(scored_root, copy_a)
+    shutil.copytree(scored_root, copy_b)
+    hashes = []
+    for root in (copy_a, copy_b):
+        cfg = config_from_dict(root_config_dict(root, "span_entropy"))
+        identity = data_identity(root, cfg.data.stream, "entropy")
+        hashes.append((config_hash(cfg, identity), identity))
+    (hash_a, identity), (hash_b, _) = hashes
+    assert hash_a == hash_b
+    cfg = config_from_dict(root_config_dict(copy_a, "span_entropy"))
+    for key in ("scorer_hash", "train_stream_sha256", "tokenizer_hash"):
+        assert key in identity
+        assert config_hash(cfg, {**identity, key: "0" * 64}) != hash_a, key
+
+
+def test_yaml_exponent_floats(tmp_path):
+    for text, expected in [
+        ("6e-4", 0.0006),
+        ("6.0e-4", 0.0006),
+        ("1E-3", 0.001),
+        ("-2.5e+1", None),
+    ]:
+        content = yaml.safe_dump(config_dict("tst"))
+        content = content.replace("peak_lr: 0.003", f"peak_lr: {text}")
+        assert f"peak_lr: {text}" in content
+        path = tmp_path / "run.yaml"
+        path.write_text(content)
+        if expected is None:  # parses, then fails the > 0 check
+            with pytest.raises(ValueError, match="^training.peak_lr: must be > 0"):
+                load_config(path)
+            continue
+        peak_lr = load_config(path).training.peak_lr
+        assert type(peak_lr) is float and peak_lr == expected
     train = load_train_script()
-    blocks = np.random.default_rng(0).integers(2, 64, size=(200, 16), dtype=np.int64)
-    np.save(tmp_path / "blocks.npy", blocks)
-    content = config_dict("tst")
-    content["data"]["blocks_path"] = str(tmp_path / "blocks.npy")
-    config = tmp_path / "run.yaml"
-    config.write_text(yaml.safe_dump(content))
+    overrides = train._overrides([train._parse_set("training.peak_lr=6e-4")])
+    cfg = config_from_dict(merge(config_dict("tst"), overrides))
+    assert type(cfg.training.peak_lr) is float and cfg.training.peak_lr == 0.0006
+
+
+@pytest.mark.parametrize("value", ["abc", "nan", "inf", "-inf", "", "1e999", "6e-4x"])
+def test_yaml_bad_float_strings_rejected(value):
+    with pytest.raises(ValueError, match="^training.peak_lr"):
+        config_from_dict(_merge({"training": {"peak_lr": value}}))
+
+
+@pytest.mark.parametrize("value", ["1e3", 1e3, "64", 2.0])
+def test_int_fields_reject_float_forms(value):
+    with pytest.raises(ValueError, match="^training.ntp_blocks_per_update"):
+        config_from_dict(_merge({"training": {"ntp_blocks_per_update": value}}))
+
+
+@pytest.mark.parametrize("path", CONFIGS, ids=lambda p: p.stem)
+def test_committed_configs_plain_decimals(path):
+    text = path.read_text()
+    assert not re.search(r"\d[eE][+-]?\d", text), path
+    cfg = load_config(path, overrides=RUN_DATA)
+    assert cfg.data.root == "/data/root"
+
+
+def _write_config(tmp_path, content) -> Path:
+    path = tmp_path / "run.yaml"
+    path.write_text(yaml.safe_dump(content))
+    return path
+
+
+def test_train_cli_tiny(scored_root, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("SLURM_JOB_ID", "77")
+    monkeypatch.setenv("SLURMD_NODENAME", "della-test")
+    train = load_train_script()
+    config = _write_config(tmp_path, root_config_dict(scored_root, "tst"))
     out = tmp_path / "out"
 
     train.main(["--config", str(config), "--out", str(out)])
     assert (out / "config.resolved.json").exists()
     assert (out / "checkpoint.pt").exists()
     lines = (out / "metrics.jsonl").read_text().splitlines()
-    assert lines
     records = [json.loads(line) for line in lines]
-    assert {r["phase"] for r in records} == {"grouped", "singleton"}
+    train_records = [r for r in records if r["kind"] == "train"]
+    assert {r["phase"] for r in train_records} == {"grouped", "singleton"}
     assert load_config(out / "config.resolved.json") == load_config(config)
 
     train.main(["--config", str(config), "--out", str(out)])
@@ -287,16 +395,13 @@ def test_train_cli_tiny(tmp_path, capsys):
     capsys.readouterr()
 
 
-def test_train_cli_set_overrides(tmp_path):
+def test_train_cli_set_overrides(scored_root, tmp_path, monkeypatch):
+    monkeypatch.setenv("SLURM_JOB_ID", "77")
+    monkeypatch.setenv("SLURMD_NODENAME", "della-test")
     train = load_train_script()
-    np.save(
-        tmp_path / "blocks.npy",
-        np.random.default_rng(0).integers(2, 64, size=(200, 16), dtype=np.int64),
-    )
-    content = config_dict("tst")
-    del content["data"]["blocks_path"]
-    config = tmp_path / "run.yaml"
-    config.write_text(yaml.safe_dump(content))
+    content = root_config_dict(scored_root, "tst")
+    del content["data"]["root"]
+    config = _write_config(tmp_path, content)
     out = tmp_path / "out"
     train.main(
         [
@@ -305,13 +410,76 @@ def test_train_cli_set_overrides(tmp_path):
             "--out",
             str(out),
             "--set",
-            f"data.blocks_path={tmp_path / 'blocks.npy'}",
+            f"data.root={scored_root}",
             "--set",
             "seed=3",
         ]
     )
     resolved = load_config(out / "config.resolved.json")
     assert resolved.seed == 3
-    assert resolved.data.blocks_path == str(tmp_path / "blocks.npy")
+    assert resolved.data.root == str(scored_root)
     with pytest.raises(SystemExit):
         train.main(["--config", str(config), "--out", str(out), "--set", "seed"])
+
+
+def test_login_guard_train(scored_root, tmp_path, monkeypatch, capsys):
+    train = load_train_script()
+    config = _write_config(tmp_path, root_config_dict(scored_root, "ntp"))
+    out = tmp_path / "runs" / "guarded"
+    monkeypatch.delenv("SLURM_JOB_ID", raising=False)
+    with pytest.raises(SystemExit) as error:
+        train.main(["--config", str(config), "--out", str(out)])
+    assert error.value.code != 0
+    assert "SLURM_JOB_ID" in capsys.readouterr().err
+    assert not out.exists() and not out.parent.exists()
+
+    # An salloc shell sets SLURM_JOB_ID but not SLURMD_NODENAME, and may run on a login node;
+    # sbatch and srun set both on the compute node.
+    monkeypatch.setenv("SLURM_JOB_ID", "123")
+    monkeypatch.delenv("SLURMD_NODENAME", raising=False)
+    with pytest.raises(SystemExit) as error:
+        train.main(["--config", str(config), "--out", str(out)])
+    assert error.value.code != 0
+    assert "SLURMD_NODENAME" in capsys.readouterr().err
+    assert not out.exists() and not out.parent.exists()
+
+    monkeypatch.setenv("SLURMD_NODENAME", "della-test")
+    train.main(["--config", str(config), "--out", str(out), "--max-steps", "1"])
+    manifest = json.loads((out / "run_manifest.json").read_text())
+    assert [job["slurm_job_id"] for job in manifest["jobs"]] == ["123"]
+
+
+def test_login_guard_evaluate(scored_root, tmp_path, monkeypatch, capsys):
+    train = load_train_script()
+    evaluate = load_script("evaluate")
+    config = _write_config(tmp_path, root_config_dict(scored_root, "ntp"))
+    out = tmp_path / "run"
+    train.main(
+        [
+            "--config",
+            str(config),
+            "--out",
+            str(out),
+            "--max-steps",
+            "1",
+            "--allow-local",
+        ]
+    )
+    monkeypatch.delenv("SLURM_JOB_ID", raising=False)
+    with pytest.raises(SystemExit) as error:
+        evaluate.main(["--run", str(out), "--split", "dev"])
+    assert error.value.code != 0
+    assert "SLURM_JOB_ID" in capsys.readouterr().err
+    assert not (out / "eval_dev.json").exists()
+
+    monkeypatch.setenv("SLURM_JOB_ID", "123")
+    monkeypatch.delenv("SLURMD_NODENAME", raising=False)
+    with pytest.raises(SystemExit) as error:
+        evaluate.main(["--run", str(out), "--split", "dev"])
+    assert error.value.code != 0
+    assert "SLURMD_NODENAME" in capsys.readouterr().err
+    assert not (out / "eval_dev.json").exists()
+
+    monkeypatch.setenv("SLURMD_NODENAME", "della-test")
+    evaluate.main(["--run", str(out), "--split", "dev"])
+    assert (out / "eval_dev.json").exists()

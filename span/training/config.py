@@ -3,6 +3,8 @@
 import dataclasses
 import hashlib
 import json
+import math
+import re
 import types
 import typing
 from collections.abc import Mapping
@@ -36,10 +38,23 @@ SCORE_ARMS = {
     "span_repetition": "prefix_repetition",
 }
 BOUNDARY_POLICIES = ("causal_ngram_entropy", "lagged_surprise", "prefix_repetition")
+# Score-cache signal (span.grouping.scores.SIGNALS) of each boundary policy.
+POLICY_SIGNALS = {
+    "causal_ngram_entropy": "entropy",
+    "lagged_surprise": "lagged_surprise",
+    "prefix_repetition": "novelty",
+}
+STREAMS = ("blocks", "packed")
+# Data fields that hold filesystem locations. config_hash leaves them out; the data identity
+# (file hashes) stands in for them, so a moved data root keeps the hash.
+PATH_FIELDS = ("root", "hist_pool_path")
 LOSS_WEIGHTINGS = ("source_token", "equal_group")
 PRECISIONS = ("bf16", "fp32")
 RESOLVED_NAME = "config.resolved.json"
 _MISSING = object()
+# YAML 1.1 reads exponent floats without a dot ("6e-4") as strings; accept decimal or exponent
+# text. nan and inf do not match.
+_FLOAT_TEXT = re.compile(r"[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?")
 
 
 @dataclass(frozen=True)
@@ -51,13 +66,14 @@ class TrainingConfig:
     source_block_size: int = 1024
     reference_source_tokens: int = 1_000_000_000
     precision: str = "bf16"
-    peak_lr: float = 6e-4
+    peak_lr: float = 0.0006
     betas: tuple[float, float] = (0.9, 0.95)
     weight_decay: float = 0.1
     grad_clip: float = 1.0
     warmup_compute_fraction: float = 0.02
     min_lr_ratio: float = 0.1
-    loss_chunk_size: int | None = None
+    # Positions per FP32 log-softmax slice of the loss; null means one slice.
+    loss_chunk_size: int | None = 128
     checkpoint_interval_steps: int = 500
     eval_compute_fractions: tuple[float, ...] = ()
 
@@ -76,10 +92,15 @@ class SpanConfig:
 
 @dataclass(frozen=True)
 class DataConfig:
-    blocks_path: str
+    """Prepared data root (scripts/prepare_data.py and fit_scorer.py) and run data choices.
+
+    File locations under root are fixed by the root layout (span.data.pipeline).
+    scorer_identity pins the score cache's scorer_hash for score arms.
+    """
+
+    root: str
     bos_id: int
-    scores_path: str | None = None
-    quantile_table_path: str | None = None
+    stream: str = "blocks"
     scorer_identity: str | None = None
     hist_pool_path: str | None = None
 
@@ -124,6 +145,10 @@ def _coerce(value, kind, path: str):
         return _build(kind, value, path)
     if kind is float and isinstance(value, int | float) and not isinstance(value, bool):
         return float(value)
+    if kind is float and isinstance(value, str) and _FLOAT_TEXT.fullmatch(value):
+        number = float(value)
+        if math.isfinite(number):
+            return number
     if kind in (int, str, bool) and isinstance(value, kind):
         if kind is int and isinstance(value, bool):
             raise ValueError(f"{path}: must be an int, got {value!r}")
@@ -273,13 +298,19 @@ def _validate(cfg: RunConfig) -> None:
         "data.bos_id",
         f"must be in [0, {model.vocab_size}), got {data.bos_id}",
     )
+    _choice(data.stream, STREAMS, "data.stream")
     if cfg.arm in SCORE_ARMS:
-        for name in ("scores_path", "quantile_table_path", "scorer_identity"):
-            _check(
-                getattr(data, name) is not None,
-                f"data.{name}",
-                f"required for arm {cfg.arm}",
-            )
+        _check(
+            data.scorer_identity is not None,
+            "data.scorer_identity",
+            f"required for arm {cfg.arm}",
+        )
+        # Score row i belongs to train block row i; packed windows have no score rows.
+        _check(
+            data.stream == "blocks",
+            "data.stream",
+            f"arm {cfg.arm} needs stream 'blocks', got {data.stream!r}",
+        )
         _check(
             sp.boundary_policy == SCORE_ARMS[cfg.arm],
             "span.boundary_policy",
@@ -324,13 +355,26 @@ def load_config(path, overrides: Mapping | None = None) -> RunConfig:
     return config_from_dict(_merge(data, overrides or {}))
 
 
-def _canonical(cfg: RunConfig) -> str:
-    return json.dumps(dataclasses.asdict(cfg), sort_keys=True, separators=(",", ":"))
+def score_signal(cfg: RunConfig) -> str | None:
+    """Score-cache signal the arm partitions on; None for arms without scores."""
+    if cfg.arm not in SCORE_ARMS:
+        return None
+    return POLICY_SIGNALS[cfg.span.boundary_policy]
 
 
-def config_hash(cfg: RunConfig) -> str:
-    """SHA-256 of the canonical JSON of the resolved config."""
-    return hashlib.sha256(_canonical(cfg).encode()).hexdigest()
+def config_hash(cfg: RunConfig, data_identity: Mapping[str, str] | None = None) -> str:
+    """SHA-256 of canonical JSON: the resolved config without path fields, plus data identity.
+
+    data_identity (span.data.pipeline.data_identity) holds the hashes of the prepared data,
+    tokenizer, and scorer, so the hash follows the data, not where it is stored.
+    """
+    resolved = dataclasses.asdict(cfg)
+    for name in PATH_FIELDS:
+        del resolved["data"][name]
+    identity = None if data_identity is None else dict(sorted(data_identity.items()))
+    payload = {"config": resolved, "data_identity": identity}
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()
 
 
 def dump_resolved(cfg: RunConfig, out_dir) -> Path:

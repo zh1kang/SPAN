@@ -13,6 +13,9 @@ Every output lives under root:
     data/prepare_manifest.json
     scorer/                             scorer, quantile table, score cache (fit_scorer_cache)
 
+Run-time loaders (open_train_stream, load_train_scores, open_eval_split, check_tokenizer) read a
+file only after its sha256 matches prepare_manifest.json or score_cache/index.json.
+
 Each prepare stage is built in data/<stage>.tmp and renamed into place, with _stage.json listing
 the sha256 of each file and the digests of the stages it read. A rerun verifies those hashes and
 skips finished stages; a different config in the same root raises.
@@ -32,10 +35,16 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from span.data.blocks import (
+    DOC_BYTES_FILE,
+    OFFSETS_FILE,
+    TOKENS_FILE,
+    BlockIterator,
+    PackedIterator,
     SplitTokens,
     eval_windows,
     full_block_index,
     open_blocks,
+    open_packed_stream,
     shuffled_order,
     window_bytes,
     write_blocks,
@@ -80,6 +89,13 @@ EOS_PACKING_NOTE = (
     "Faithful TST packs documents with EOS separators; this is an assumption, not a published "
     "TST detail (SPAN.md 6.1)."
 )
+
+TRAIN_STREAM_FILES = {
+    "blocks": "data/blocks/train_blocks.npy",
+    "packed": "data/blocks/train_packed.npy",
+}
+QUANTILE_TABLE_FILE = "scorer/quantile_table.npy"
+SCORE_INDEX_FILE = "scorer/score_cache/index.json"
 
 _ENCODE_BATCH = 4096
 _MINHASH_CHUNK = 8192
@@ -585,3 +601,216 @@ def fit_scorer_cache(
     _write_json(tmp / "score_cache" / "index.json", index)
     os.replace(tmp, out)
     return index
+
+
+# Run-time loaders
+
+
+def _prepare_manifest(root: Path) -> dict:
+    return json.loads((data_dir(root) / "prepare_manifest.json").read_text())
+
+
+def _stream_file(stream: str) -> str:
+    if stream not in TRAIN_STREAM_FILES:
+        raise ValueError(
+            f"stream must be one of {tuple(TRAIN_STREAM_FILES)}, got {stream!r}"
+        )
+    return TRAIN_STREAM_FILES[stream]
+
+
+def _verified_tokenizer(root: Path, manifest: dict):
+    tok, tok_hash = load_tokenizer(data_dir(root) / "tokenizer")
+    if tok_hash != manifest["tokenizer_hash"]:
+        raise ValueError("data/tokenizer: hash does not match prepare_manifest.json")
+    return tok
+
+
+def open_train_stream(
+    root: str | os.PathLike, stream: str, window: int
+) -> BlockIterator | PackedIterator:
+    """Verified train stream: "blocks" rows of train_blocks.npy, or "packed" windows.
+
+    The file's sha256 must match prepare_manifest.json before the iterator is built; the
+    iterator state records that hash, so a resume on another file fails.
+    """
+    root = Path(root).resolve()
+    rel = _stream_file(stream)
+    manifest = _prepare_manifest(root)
+    path = _verified(root, manifest, rel)
+    file_hash = manifest["files"][rel]
+    if stream == "packed":
+        return PackedIterator(open_packed_stream(path), file_hash, window)
+    blocks = open_blocks(path)
+    if blocks.shape[1] != window:
+        raise ValueError(f"{rel}: blocks have T={blocks.shape[1]}, window is {window}")
+    return BlockIterator(blocks, file_hash)
+
+
+def load_train_scores(
+    root: str | os.PathLike, signal: str, scorer_hash: str
+) -> tuple[np.ndarray, np.ndarray, dict]:
+    """(float16 scores [N, T] of every train row in row order, quantile levels, index).
+
+    Row i is the score of row i of the verified train block file. scorer_hash is the run's pin
+    (data.scorer_identity). The index must name the train block file and tokenizer of
+    prepare_manifest.json; the quantile table and every shard must match their sha256; shards
+    must cover every train row [0, N) in order; each shard's blocks digest is recomputed from
+    the verified rows. Only the signal whose quantile table fit_scorer_cache wrote can be loaded.
+    """
+    from span.grouping import scores  # imports torch; prepare does not need it
+
+    root = Path(root).resolve()
+    index = json.loads((root / SCORE_INDEX_FILE).read_text())
+    if index["scorer_hash"] != scorer_hash:
+        raise ValueError(
+            f"{SCORE_INDEX_FILE}: scorer_hash {index['scorer_hash']} differs from the "
+            f"run's data.scorer_identity {scorer_hash}"
+        )
+    table_signal = index["quantile_table"]["signal"]
+    if signal != table_signal:
+        raise ValueError(
+            f"no quantile table for signal {signal!r}; {SCORE_INDEX_FILE} has one for "
+            f"{table_signal!r} only"
+        )
+    manifest = _prepare_manifest(root)
+    rel = TRAIN_STREAM_FILES["blocks"]
+    if (
+        index["train_blocks_file"] != rel
+        or index["train_blocks_sha256"] != manifest["files"][rel]
+    ):
+        raise ValueError(
+            f"{SCORE_INDEX_FILE}: train_blocks_sha256 does not match {rel} in "
+            "prepare_manifest.json"
+        )
+    if index["tokenizer_hash"] != manifest["tokenizer_hash"]:
+        raise ValueError(
+            f"{SCORE_INDEX_FILE}: tokenizer_hash does not match prepare_manifest.json"
+        )
+    table_path = root / QUANTILE_TABLE_FILE
+    if sha256_file(table_path) != index["quantile_table_sha256"]:
+        raise ValueError(
+            f"{QUANTILE_TABLE_FILE}: sha256 does not match quantile_table_sha256 in "
+            f"{SCORE_INDEX_FILE}"
+        )
+    blocks = open_blocks(_verified(root, manifest, rel))
+    n = index["num_blocks"]
+    if n != len(blocks):
+        # A score arm may read any train row; a cache of the first rows (fit_scorer
+        # --num-blocks, for diagnostics) would fail later, inside a grouped step.
+        raise ValueError(
+            f"{SCORE_INDEX_FILE}: the cache covers {n} of {len(blocks)} train rows; "
+            "training needs every row (run fit_scorer.py without --num-blocks)"
+        )
+    covered = 0
+    for shard in index["shards"]:
+        a, b = shard["rows"]
+        if a != covered or b <= a:
+            raise ValueError(
+                f"{SCORE_INDEX_FILE}: shard {shard['file']} rows [{a}, {b}) leave a gap or "
+                f"overlap after row {covered}"
+            )
+        covered = b
+    if covered != n:
+        raise ValueError(
+            f"{SCORE_INDEX_FILE}: shard rows end at {covered}, num_blocks is {n}"
+        )
+
+    out = np.empty((n, blocks.shape[1]), dtype=np.float16)
+    cache = table_path.parent / "score_cache"
+    for shard in index["shards"]:
+        a, b = shard["rows"]
+        path = cache / shard["file"]
+        if sha256_file(path) != shard["sha256"]:
+            raise ValueError(
+                f"score_cache/{shard['file']}: sha256 does not match {SCORE_INDEX_FILE}"
+            )
+        rows = np.asarray(blocks[a:b])
+        cached = scores.load_score_cache(
+            path, scorer_hash=scorer_hash, blocks_digest=scores.blocks_digest(rows)
+        )
+        out[a:b] = getattr(cached, signal)
+    return out, np.load(table_path), index
+
+
+def scorer_cost(index: dict):
+    """ScorerCost from the measured values in score_cache/index.json (none are estimated)."""
+    from span.training.budget import ScorerCost
+
+    cost, n = index["scorer_cost"], index["num_blocks"]
+    T, rest = divmod(cost["train_scored_tokens"], n)
+    if rest:
+        raise ValueError(
+            f"train_scored_tokens {cost['train_scored_tokens']} is not num_blocks x T"
+        )
+    return ScorerCost(
+        one_time_seconds=cost["fit_seconds"] + cost["calibration_seconds"],
+        one_time_tokens=cost["fit_tokens"] + cost["calibration_scored_tokens"],
+        seconds_per_block=cost["train_seconds"] / n,
+        T=T,
+    )
+
+
+def data_identity(
+    root: str | os.PathLike,
+    stream: str,
+    signal: str | None = None,
+    hist_pool_path: str | os.PathLike | None = None,
+) -> dict[str, str]:
+    """Hashes that name a run's data independent of where the root is stored.
+
+    Prepared data and tokenizer always; the scorer, quantile table, and score cache index for
+    score arms (signal not None); the hist pool file for random_hist. The loaders verify the
+    files against these values.
+    """
+    root = Path(root).resolve()
+    manifest = _prepare_manifest(root)
+    rel = _stream_file(stream)
+    identity = {
+        "prepare_config_hash": manifest["config_hash"],
+        "revision": manifest["revision"],
+        "dataset_files_digest": _digest(manifest["dataset_files"]),
+        "tokenizer_hash": manifest["tokenizer_hash"],
+        "train_stream_file": rel,
+        "train_stream_sha256": manifest["files"][rel],
+    }
+    if signal is not None:
+        index_path = root / SCORE_INDEX_FILE
+        index = json.loads(index_path.read_text())
+        identity |= {
+            "scorer_hash": index["scorer_hash"],
+            "normalizer_hash": index["normalizer_hash"],
+            "quantile_table_sha256": index["quantile_table_sha256"],
+            "score_cache_index_sha256": sha256_file(index_path),
+        }
+    if hist_pool_path is not None:
+        identity["hist_pool_sha256"] = sha256_file(hist_pool_path)
+    return identity
+
+
+def check_tokenizer(root: str | os.PathLike, bos_id: int, vocab_size: int) -> None:
+    """Raise unless the root's verified tokenizer has BOS id bos_id and vocab_size tokens."""
+    root = Path(root).resolve()
+    tok = _verified_tokenizer(root, _prepare_manifest(root))
+    if bos_id != BOS_ID:
+        raise ValueError(
+            f"data.bos_id: {bos_id} differs from the tokenizer BOS id {BOS_ID}"
+        )
+    if vocab_size != tok.get_vocab_size():
+        raise ValueError(
+            f"model.vocab_size: {vocab_size} differs from the tokenizer vocab size "
+            f"{tok.get_vocab_size()}"
+        )
+
+
+def open_eval_split(
+    root: str | os.PathLike, split: str
+) -> tuple[SplitTokens, np.ndarray]:
+    """(verified token store of a dev or test split, UTF-8 byte length of each token id)."""
+    if split not in EVAL_SPLITS:
+        raise ValueError(f"split must be one of {EVAL_SPLITS}, got {split!r}")
+    root = Path(root).resolve()
+    manifest = _prepare_manifest(root)
+    for name in (TOKENS_FILE, OFFSETS_FILE, DOC_BYTES_FILE):
+        _verified(root, manifest, f"data/blocks/{split}/{name}")
+    tok = _verified_tokenizer(root, manifest)
+    return SplitTokens.open(data_dir(root) / "blocks" / split), token_byte_lengths(tok)

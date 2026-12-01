@@ -1,11 +1,15 @@
 """Tiny trainer setups shared by the budget, resolution, trainer, and checkpoint tests."""
 
 import copy
+import json
 
+import data_fixtures
 import numpy as np
+import pytest
 import torch
 
 from span.data import ArrayBlockStream
+from span.data.tokenizer import BOS_ID
 from span.grouping import QuantileTable, random_exact_partition
 from span.model import Transformer
 from span.training.config import ARMS, SCORE_ARMS, config_from_dict
@@ -75,10 +79,9 @@ def config_dict(arm: str = "tst", **sections) -> dict:
             "boundary_policy": POLICY.get(arm, "causal_ngram_entropy"),
         },
         "data": {
-            "blocks_path": "blocks.npy",
+            "root": "root",
             "bos_id": BOS,
-            "scores_path": "scores.npy",
-            "quantile_table_path": "table.npy",
+            "stream": "blocks",
             "scorer_identity": "synthetic-scorer-v1",
             "hist_pool_path": "pool.npy",
         },
@@ -154,3 +157,40 @@ class RepeatingStream:
 
     def load_state_dict(self, state):
         self.cursor = int(state["cursor"])
+
+
+@pytest.fixture(scope="session")
+def scored_root(tmp_path_factory):
+    """Tiny prepared root with a scorer and a score cache in 7-row shards. Read-only: copy it
+    before changing any file."""
+    from span.data.pipeline import fit_scorer_cache, prepare
+
+    root = tmp_path_factory.mktemp("scored") / "root"
+    with pytest.MonkeyPatch.context() as mp:
+        data_fixtures.fake_download(root, data_fixtures.tiny_corpus(), 3, mp)
+    manifest = prepare(root, data_fixtures.tiny_config())
+    assert manifest["capacity"]["pass"]
+    fit_scorer_cache(root, shard_blocks=7)
+    return root
+
+
+def root_config_dict(root, arm: str = "ntp", **sections) -> dict:
+    """A tiny run config for the prepared root of data_fixtures.tiny_config."""
+    data_cfg = data_fixtures.tiny_config()
+    scorer_identity = None
+    if arm in SCORE_ARMS:
+        index = root / "scorer" / "score_cache" / "index.json"
+        scorer_identity = json.loads(index.read_text())["scorer_hash"]
+    raw = config_dict(
+        arm,
+        data={
+            "root": str(root),
+            "bos_id": BOS_ID,
+            "stream": "blocks",
+            "scorer_identity": scorer_identity,
+            "hist_pool_path": None,
+        },
+    )
+    raw["model"].update(vocab_size=data_cfg.vocab_size, max_context=data_cfg.block_size)
+    raw["training"]["source_block_size"] = data_cfg.block_size
+    return merge(raw, sections)
