@@ -7,6 +7,7 @@ dry-run hash test, on CPU with a tiny config.
 import json
 import os
 import re
+import shutil
 from pathlib import Path
 
 import pytest
@@ -75,9 +76,10 @@ def test_committed_tables_plan(rm, base, scored_root):
         f"{arm}-lr{lr}-s0"
         for arm in ("ntp", "tst")
         for lr in ("0.0003", "0.0006", "0.0012")
-    ]
+    ] + ["ntp-lr0.0006-s1"]
     assert {r.arm for r in runs} == {"ntp", "tst"}
-    assert {r.seed for r in runs} == {0}
+    assert [(r.seed, r.peak_lr) for r in runs if r.seed != 0] == [(1, 0.0006)]
+    assert runs[-1].arm == "ntp"
     assert {r.peak_lr for r in runs} == LRS
     for run in runs:
         assert set_value(run, "training.reference_source_tokens") == str(PILOT_TOKENS)
@@ -103,15 +105,21 @@ def test_phase_arms_fills_lr_split_and_shared(
     rm, base, scored_root, tmp_path, ntp_lr, grouped_lr
 ):
     write_decision(base / "runs", ntp_lr, grouped_lr)
-    runs = rm.plan(arms_table(tmp_path, scored_root), base / "runs", scored_root)
-    by_name = {r.name: r for r in runs}
-    assert set(by_name) == {
-        "ntp-s1",
+    committed = rm.plan(arms_table(tmp_path, scored_root), base / "runs", scored_root)
+    # The NTP noise-floor seed is in phase_lr.yaml, so phase_arms.yaml has no NTP run.
+    assert {r.name for r in committed} == {
         "random_exact-s0",
         "span_entropy-s0",
         "span_shuffled-s0",
     }
-    assert by_name["ntp-s1"].peak_lr == ntp_lr and by_name["ntp-s1"].seed == 1
+    ntp = {"name": "ntp-s2", "config": "configs/ntp.yaml", "seed": 2}
+    table = yaml.safe_load(PHASE_ARMS.read_text())
+    runs_list = [*table["runs"], {**ntp, "peak_lr": "from_decision"}]
+    runs = rm.plan(
+        arms_table(tmp_path, scored_root, runs=runs_list), base / "runs", scored_root
+    )
+    by_name = {r.name: r for r in runs}
+    assert by_name["ntp-s2"].peak_lr == ntp_lr and by_name["ntp-s2"].seed == 2
     for name in ("random_exact-s0", "span_entropy-s0", "span_shuffled-s0"):
         assert by_name[name].peak_lr == grouped_lr
         assert by_name[name].seed == 0
@@ -390,12 +398,12 @@ def submit(rm, table=PHASE_LR, *extra) -> int:
 def test_submit_records_ledger(rm, base, slurm):
     assert submit(rm, PHASE_LR, "--after-ok", "11", "12") == 0
     calls = sbatch_calls(slurm)
-    assert len(calls) == 6
+    assert len(calls) == 7
     assert {cwd for cwd, _ in calls} == {str(REPO)}
     entries = ledger(base)
     planned = rm.plan(PHASE_LR, base / "runs", os.environ["SPAN_DATA_ROOT"])
     assert [e["name"] for e in entries] == [r.name for r in planned]
-    assert [e["job_id"] for e in entries] == [str(1001 + i) for i in range(6)]
+    assert [e["job_id"] for e in entries] == [str(1001 + i) for i in range(7)]
     assert [e["config_hash"] for e in entries] == [r.config_hash for r in planned]
     for entry, (_, args), run in zip(entries, calls, planned):
         assert entry["dependency"] == "afterok:11:12"
@@ -416,14 +424,14 @@ def test_submit_idempotent(rm, base, slurm):
     first = ledger(base)
     (slurm / "queue").write_text("".join(e["job_id"] + "\n" for e in first))
     assert submit(rm) == 0
-    assert len(sbatch_calls(slurm)) == 6 and ledger(base) == first
+    assert len(sbatch_calls(slurm)) == 7 and ledger(base) == first
     squeue_args = (slurm / "squeue.log").read_text().splitlines()
     assert squeue_args and all("--noheader --format=%i" in a for a in squeue_args)
 
     # Jobs gone, no manifests: every run is submitted again (train.py resumes or starts).
     (slurm / "queue").write_text("")
     assert submit(rm) == 0
-    assert len(sbatch_calls(slurm)) == 12 and len(ledger(base)) == 12
+    assert len(sbatch_calls(slurm)) == 14 and len(ledger(base)) == 14
 
     # A complete run with the planned hash is skipped.
     planned = rm.plan(PHASE_LR, base / "runs", os.environ["SPAN_DATA_ROOT"])
@@ -433,8 +441,8 @@ def test_submit_idempotent(rm, base, slurm):
         json.dumps({"status": "complete", "config_hash": done.config_hash})
     )
     assert submit(rm) == 0
-    calls = sbatch_calls(slurm)[12:]
-    assert len(calls) == 5
+    calls = sbatch_calls(slurm)[14:]
+    assert len(calls) == 6
     assert not any(f"pilot_lr/{done.name}" in args for _, args in calls)
 
 
@@ -450,7 +458,7 @@ def test_submit_resume_incomplete(rm, base, slurm, capsys):
     out = capsys.readouterr().out
     assert f"{run.name} " in out and "status=resume" in out
     assert submit(rm) == 0
-    assert len(sbatch_calls(slurm)) == 6
+    assert len(sbatch_calls(slurm)) == 7
 
 
 @pytest.mark.parametrize("kind", ["manifest", "resolved"])
@@ -484,14 +492,14 @@ def test_submit_partial_failure(rm, base, slurm, monkeypatch):
     (slurm / "queue").write_text("1001\n1002\n")
     assert submit(rm) == 0
     names = [e["name"] for e in ledger(base)]
-    assert len(names) == 6 and len(set(names)) == 6
+    assert len(names) == 7 and len(set(names)) == 7
 
 
 def test_submit_fails_closed_without_squeue(rm, base, slurm, monkeypatch):
     assert submit(rm) == 0
     monkeypatch.setenv("FAKE_SQUEUE_FAIL", "1")
     assert submit(rm) != 0
-    assert len(sbatch_calls(slurm)) == 6
+    assert len(sbatch_calls(slurm)) == 7
 
 
 def test_submit_requires_span_runs(rm, base, slurm, monkeypatch, tmp_path):
@@ -503,6 +511,24 @@ def test_submit_requires_span_runs(rm, base, slurm, monkeypatch, tmp_path):
     with pytest.raises(SystemExit):
         submit(rm)
     assert sbatch_calls(slurm) == []
+
+
+def test_submit_requires_span_data_root(
+    rm, base, slurm, monkeypatch, scored_root, tmp_path, capsys
+):
+    other = tmp_path / "other_data"
+    shutil.copytree(scored_root, other)
+    assert submit(rm, PHASE_LR, "--data-root", str(other)) != 0
+    assert "SPAN_DATA_ROOT" in capsys.readouterr().err
+    assert sbatch_calls(slurm) == []
+    monkeypatch.delenv("SPAN_DATA_ROOT")
+    assert submit(rm, PHASE_LR, "--data-root", str(scored_root)) != 0
+    assert sbatch_calls(slurm) == []
+    assert not (base / "runs" / "pilot_lr" / "ledger.json").exists()
+    # The same folder through another spelling is accepted.
+    monkeypatch.setenv("SPAN_DATA_ROOT", str(scored_root))
+    assert submit(rm, PHASE_LR, "--data-root", f"{scored_root}/.") == 0
+    assert len(sbatch_calls(slurm)) == 7
 
 
 def test_local_needs_dry_run(rm, base, slurm):

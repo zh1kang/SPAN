@@ -7,6 +7,8 @@ scripts/train.py writes; test_reader_on_real_tiny_run checks the reader on a rea
 import dataclasses
 import hashlib
 import json
+import re
+import shutil
 from pathlib import Path
 
 import pytest
@@ -148,10 +150,12 @@ def lr_runs(root: Path, ntp: dict, tst: dict, **kwargs) -> Path:
     return phase
 
 
-def select(*dirs, out=None) -> int:
+def select(*dirs, out=None, force=False) -> int:
     argv = ["--runs", *map(str, dirs)]
     if out is not None:
         argv += ["--out", str(out)]
+    if force:
+        argv.append("--force-new-decision")
     return load_script("select_lr").main(argv)
 
 
@@ -229,20 +233,20 @@ def test_split_unknown_floor(tmp_path):
     assert any("strict best" in line for line in result["rule_trace"])
 
 
-def floor_runs(tmp_path, tst_gap: float) -> tuple[Path, Path]:
+def floor_runs(tmp_path, tst_gap: float) -> Path:
+    """pilot_lr as in configs/pilot/phase_lr.yaml: the grid runs and NTP seed 1 at 6e-4."""
     phase = lr_runs(
         tmp_path,
         {0.0003: 3.10, 0.0006: 3.00, 0.0012: 3.05},
         {0.0003: 3.00, 0.0006: 2.90 + tst_gap, 0.0012: 2.90},
     )
-    arms = tmp_path / "pilot_arms"
-    write_run(arms / "ntp-s1", "ntp", 1, 0.0006, 3.02)
-    return phase, arms
+    write_run(phase / "ntp-lr0.0006-s1", "ntp", 1, 0.0006, 3.02)
+    return phase
 
 
 def test_noise_floor_tie_shares(tmp_path):
-    phase, arms = floor_runs(tmp_path, 0.01)
-    assert select(phase, arms) == 0
+    phase = floor_runs(tmp_path, 0.01)
+    assert select(phase) == 0
     result = decision_of(phase)
     assert result["noise_floor"]["status"] == "measured"
     assert result["noise_floor"]["value"] == pytest.approx(0.02)
@@ -257,8 +261,8 @@ def test_noise_floor_tie_shares(tmp_path):
 
 
 def test_noise_floor_too_small_splits(tmp_path):
-    phase, arms = floor_runs(tmp_path, 0.03)
-    assert select(phase, arms) == 0
+    phase = floor_runs(tmp_path, 0.03)
+    assert select(phase) == 0
     result = decision_of(phase)
     assert result["decision"] == {
         "mode": "split",
@@ -343,9 +347,89 @@ def test_dev_only(tmp_path):
 
 
 def test_output_deterministic(tmp_path):
-    phase, arms = floor_runs(tmp_path, 0.01)
+    phase = floor_runs(tmp_path, 0.01)
     first, second = tmp_path / "a.json", tmp_path / "b.json"
-    assert select(phase, arms, out=first) == 0
-    assert select(phase, arms, out=second) == 0
+    assert select(phase, out=first) == 0
+    assert select(phase, out=second) == 0
     assert first.read_bytes() == second.read_bytes()
     assert not (phase / "lr_decision.json").exists()
+
+
+def rewrite_run(phase: Path, arm: str, lr: float, nll: float) -> None:
+    shutil.rmtree(phase / f"{arm}-lr{lr}-s0")
+    write_run(phase / f"{arm}-lr{lr}-s0", arm, 0, lr, nll)
+
+
+def archives(phase: Path) -> list[Path]:
+    return sorted(phase.glob("lr_decision.*.json"))
+
+
+def test_rerun_same_content_is_noop(tmp_path, capsys):
+    phase = floor_runs(tmp_path, 0.01)
+    assert select(phase) == 0
+    path = phase / "lr_decision.json"
+    before = (path.read_bytes(), path.stat().st_mtime_ns)
+    assert select(phase) == 0
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+    assert "unchanged" in capsys.readouterr().out
+    assert archives(phase) == []
+    assert select(phase, force=True) == 0
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+    assert archives(phase) == []
+
+
+def test_refuses_changed_decision(tmp_path, capsys):
+    phase = floor_runs(tmp_path, 0.01)
+    assert select(phase) == 0
+    path = phase / "lr_decision.json"
+    old = path.read_bytes()
+    assert json.loads(old)["decision"]["mode"] == "shared"
+    rewrite_run(phase, "tst", 0.0006, 2.95)  # TST best is now 0.0012 outside the floor
+    capsys.readouterr()
+    assert select(phase) != 0
+    assert "--force-new-decision" in capsys.readouterr().err
+    assert path.read_bytes() == old
+    assert archives(phase) == []
+
+
+def test_force_new_decision_keeps_old_file(tmp_path):
+    phase = floor_runs(tmp_path, 0.01)
+    assert select(phase) == 0
+    path = phase / "lr_decision.json"
+    old = path.read_bytes()
+    rewrite_run(phase, "tst", 0.0006, 2.95)
+    assert select(phase, force=True) == 0
+    (archive,) = archives(phase)
+    assert re.fullmatch(r"lr_decision\.\d{8}T\d{6}Z\.json", archive.name)
+    assert archive.read_bytes() == old
+    assert json.loads(path.read_text())["decision"]["mode"] == "split"
+
+
+def test_force_refuses_existing_archive(tmp_path, monkeypatch, capsys):
+    phase = floor_runs(tmp_path, 0.01)
+    assert select(phase) == 0
+    path = phase / "lr_decision.json"
+    old = path.read_bytes()
+    rewrite_run(phase, "tst", 0.0006, 2.95)
+    script = load_script("select_lr")
+    monkeypatch.setattr(script, "_stamp", lambda: "20260101T000000Z")
+    taken = phase / "lr_decision.20260101T000000Z.json"
+    taken.write_text("{}")
+    assert script.main(["--runs", str(phase), "--force-new-decision"]) != 0
+    assert str(taken) in capsys.readouterr().err
+    assert path.read_bytes() == old and taken.read_text() == "{}"
+
+
+def test_out_below_span_base_on_della(tmp_path, monkeypatch, capsys):
+    phase = floor_runs(tmp_path, 0.01)
+    base = (tmp_path / "base").resolve()
+    base.mkdir()
+    monkeypatch.setattr(pilot, "SPAN_BASE", base)
+    monkeypatch.setenv("SPAN_BASE", str(base))
+    assert select(phase) != 0  # default out is below phase, outside base
+    assert select(phase, out=tmp_path / "x.json") != 0
+    assert str(base) in capsys.readouterr().err
+    assert not (phase / "lr_decision.json").exists()
+    assert not (tmp_path / "x.json").exists()
+    assert select(phase, out=base / "lr_decision.json") == 0
+    assert (base / "lr_decision.json").is_file()

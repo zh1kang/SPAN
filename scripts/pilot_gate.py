@@ -1,14 +1,17 @@
 """H1 gate of the pilot runs (SPAN.md section 9 run plan, step 2).
 
-    pilot_gate.py --runs-root DIR --data-root DIR --recovery-margin NATS [--out PATH]
+    pilot_gate.py --runs-root DIR --data-root DIR [--recovery-margin NATS] [--out PATH]
 
-Reads RUNS_ROOT/pilot_lr/lr_decision.json, the gate runs (pilot_lr ntp and tst seed 0 at the
-decision LRs; pilot_arms ntp seed 1, random_exact, span_entropy, span_shuffled seed 0), and
+Reads RUNS_ROOT/pilot_lr/lr_decision.json, the gate runs (pilot_lr: ntp and tst seed 0 at the
+decision LRs, and ntp seed 1 with ntp seed 0 at the same LR for the noise floor; pilot_arms:
+random_exact, span_entropy, span_shuffled seed 0), and
 DATA_ROOT/reports/partition_diagnostics_train.json. Only dev eval records are read. Writes PATH
 (default RUNS_ROOT/pilot_gate.json) with PASS/FAIL per check: h1, finite, recovery, accounting,
-partition_diagnostics. --recovery-margin (nats of dev nll above NTP seed 0 at the first eval
-after the grouped phase) has no default and is recorded. Exits 0 whether the gate passes or
-fails, and nonzero only for unreadable or inconsistent inputs, without writing PATH.
+partition_diagnostics. --recovery-margin is the largest dev nll excess over NTP seed 0 at the
+first eval after the grouped phase; its default (SPAN.md section 9 run plan) was chosen before
+any pilot data, and the value used is recorded. With SPAN_BASE set (Della), PATH must be below
+SPAN_BASE. Exits 0 whether the gate passes or fails, and nonzero only for unreadable or
+inconsistent inputs or a refused PATH, without writing PATH.
 """
 
 import argparse
@@ -17,11 +20,12 @@ import math
 import sys
 from pathlib import Path
 
-from span.analysis.pilot import gate, gate_runs, load_runs
+from span.analysis.pilot import check_out_path, gate, gate_runs, load_runs
 from span.data.manifests import sha256_file
 from span.training.manifest import write_json_atomic
 
 REPORT = "reports/partition_diagnostics_train.json"
+RECOVERY_MARGIN = 0.10  # nats; a stability check fixed before pilot data
 
 
 def _margin(text: str) -> float:
@@ -36,14 +40,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--runs-root", type=Path, required=True)
     parser.add_argument("--data-root", type=Path, required=True)
     parser.add_argument(
-        "--recovery-margin", type=_margin, required=True, metavar="NATS"
+        "--recovery-margin",
+        type=_margin,
+        default=RECOVERY_MARGIN,
+        metavar="NATS",
+        help=f"default {RECOVERY_MARGIN}",
     )
     parser.add_argument("--out", type=Path, help="default RUNS_ROOT/pilot_gate.json")
     args = parser.parse_args(argv)
-    out = args.out or args.runs_root / "pilot_gate.json"
     decision_path = args.runs_root / "pilot_lr" / "lr_decision.json"
     report_path = args.data_root / REPORT
     try:
+        out = check_out_path(args.out or args.runs_root / "pilot_gate.json")
         if not decision_path.is_file():
             raise ValueError(
                 f"{decision_path} does not exist; run scripts/select_lr.py"

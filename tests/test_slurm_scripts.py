@@ -179,6 +179,7 @@ def test_env_sh_exports_under_root():
     assert env["SPAN_DATA_ROOT"] == BASE
     assert env["SPAN_RUNS"] == f"{BASE}/runs"
     assert env["SPAN_LOGS"] == f"{BASE}/logs"
+    assert env["SPAN_BASE"] == BASE
     assert env["HF_HUB_OFFLINE"] == env["HF_DATASETS_OFFLINE"] == "1"
     assert Path(SCRATCH).exists() == existed  # sourcing creates nothing
 
@@ -192,6 +193,7 @@ def test_env_sh_accepts_subdirectory_root():
     # The #SBATCH --output and --error paths are literal, so the Slurm log folder is BASE/logs
     # for every ROOT.
     assert env["SPAN_LOGS"] == f"{BASE}/logs"
+    assert env["SPAN_BASE"] == BASE
 
 
 @pytest.mark.parametrize(

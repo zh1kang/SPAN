@@ -3,13 +3,17 @@ synthetic run directories and a synthetic partition_diagnostics_train.json."""
 
 import hashlib
 import json
+import shutil
 from pathlib import Path
 
 import pytest
 from test_cli_e2e import load_script
 from test_select_lr import DATA, SCORER, write_run
 
+from span.analysis import pilot
+
 NTP_LR, GROUPED_LR = 0.0006, 0.0012
+FLOOR_LR = 0.0006  # the LR of the NTP seed 1 run in configs/pilot/phase_lr.yaml
 GAIN = 4.0
 EPS = 1e-6
 
@@ -48,11 +52,11 @@ def partition_report(**changes) -> dict:
 def make_gate_dirs(
     tmp_path, *, with_seed1=True, report=True, **overrides
 ) -> tuple[Path, Path]:
-    """runs root with pilot_lr (6 runs and a split decision) and pilot_arms, and a data root.
+    """runs root with pilot_lr (7 runs and a split decision) and pilot_arms, and a data root.
 
     overrides maps a role to write_run keyword changes. Default final dev nll: NTP 3.00 (seed 1
-    3.02, so the noise floor is 0.02), TST 2.90; every grouped arm recovers at 0.5 within 0.05
-    of NTP (NTP 3.20 at 0.5, grouped arms 3.24).
+    at 6e-4 3.02, so the noise floor is 0.02), TST 2.90; every grouped arm recovers at 0.5
+    within 0.05 of NTP (NTP 3.20 at 0.5, grouped arms 3.24).
     """
     runs_root, data_root = tmp_path / "runs", tmp_path / "data"
     lr_dir, arms_dir = runs_root / "pilot_lr", runs_root / "pilot_arms"
@@ -64,7 +68,7 @@ def make_gate_dirs(
     roles = {
         "ntp_s0": (lr_dir / f"ntp-lr{NTP_LR}-s0", "ntp", 0, NTP_LR, 3.00, ntp_curve),
         "tst": (lr_dir / f"tst-lr{GROUPED_LR}-s0", "tst", 0, GROUPED_LR, 2.90, None),
-        "ntp_s1": (arms_dir / "ntp-s1", "ntp", 1, NTP_LR, 3.02, None),
+        "ntp_s1": (lr_dir / f"ntp-lr{FLOOR_LR}-s1", "ntp", 1, FLOOR_LR, 3.02, None),
         "random_exact": (
             arms_dir / "random_exact-s0",
             "random_exact",
@@ -111,7 +115,7 @@ def make_gate_dirs(
     return runs_root, data_root
 
 
-def run_gate(runs_root, data_root, *extra, margin="0.05") -> int:
+def run_gate(runs_root, data_root, *extra, margin: str | None = "0.05") -> int:
     argv = ["--runs-root", str(runs_root), "--data-root", str(data_root)]
     if margin is not None:
         argv += ["--recovery-margin", margin]
@@ -143,11 +147,15 @@ def test_gate_pass(tmp_path):
     h1 = result["checks"]["h1"]
     assert h1["values"]["ntp_minus_tst"] == pytest.approx(0.10)
     assert h1["threshold"]["noise_floor"] == pytest.approx(0.02)
+    assert h1["threshold"]["noise_floor_lr"] == FLOOR_LR
+    roles = {i["role"]: Path(i["run"]).name for i in result["inputs"]}
+    assert roles["ntp_s1"] == f"ntp-lr{FLOOR_LR}-s1"
+    assert roles["ntp_s0_floor"] == roles["ntp_s0"] == f"ntp-lr{NTP_LR}-s0"
     names = {Path(i["run"]).name for i in result["inputs"]}
     assert names == {
         f"ntp-lr{NTP_LR}-s0",
         f"tst-lr{GROUPED_LR}-s0",
-        "ntp-s1",
+        f"ntp-lr{FLOOR_LR}-s1",
         "random_exact-s0",
         "span_entropy-s0",
         "span_shuffled-s0",
@@ -314,12 +322,78 @@ def test_gate_output_deterministic(tmp_path):
     assert first.read_bytes() == second.read_bytes()
 
 
-def test_recovery_margin_required(tmp_path):
+def test_recovery_margin_default(tmp_path):
+    # 0.08 above NTP at the first eval after the grouped phase: within the default 0.10 nats,
+    # outside a margin of 0.05.
+    curve = (3.50, 3.28, 3.10, 2.90)
+    runs_root, data_root = make_gate_dirs(tmp_path, tst={"curve": curve})
+    assert run_gate(runs_root, data_root, margin=None) == 0
+    result = gate_json(runs_root)
+    assert result["recovery_margin"] == 0.10
+    recovery = result["checks"]["recovery"]
+    assert recovery["threshold"]["recovery_margin"] == 0.10
+    assert recovery["pass"] is True
+    assert run_gate(runs_root, data_root, margin="0.05") == 0
+    result = gate_json(runs_root)
+    assert result["recovery_margin"] == 0.05
+    assert result["checks"]["recovery"]["pass"] is False
+
+
+def test_recovery_margin_invalid(tmp_path):
     runs_root, data_root = make_gate_dirs(tmp_path)
-    with pytest.raises(SystemExit) as error:
-        run_gate(runs_root, data_root, margin=None)
-    assert error.value.code == 2
     for bad in ("nan", "-0.1", "inf"):
-        with pytest.raises(SystemExit):
+        with pytest.raises(SystemExit) as error:
             run_gate(runs_root, data_root, margin=bad)
+        assert error.value.code == 2
     assert not (runs_root / "pilot_gate.json").exists()
+
+
+def test_noise_floor_at_reference_lr(tmp_path):
+    # The decision gives NTP 1.2e-3; the noise floor still comes from the seed pair at 6e-4.
+    runs_root, data_root = make_gate_dirs(tmp_path)
+    decision = runs_root / "pilot_lr" / "lr_decision.json"
+    shared = {"mode": "shared", "ntp_lr": GROUPED_LR, "grouped_lr": GROUPED_LR}
+    decision.write_text(json.dumps({"decision": shared}))
+    assert run_gate(runs_root, data_root) == 0
+    result = gate_json(runs_root)
+    h1 = result["checks"]["h1"]
+    assert h1["threshold"]["noise_floor"] == pytest.approx(0.02)
+    assert h1["threshold"]["noise_floor_lr"] == FLOOR_LR
+    assert h1["values"]["nll_ntp_s0_floor"] == 3.00
+    assert h1["values"]["nll_ntp_s0"] == 1.0
+    roles = {i["role"]: Path(i["run"]).name for i in result["inputs"]}
+    assert roles["ntp_s0"] == f"ntp-lr{GROUPED_LR}-s0"
+    assert roles["ntp_s0_floor"] == f"ntp-lr{FLOOR_LR}-s0"
+
+
+def test_seed1_in_pilot_arms_refused(tmp_path, capsys):
+    runs_root, data_root = make_gate_dirs(tmp_path)
+    write_run(runs_root / "pilot_arms" / "ntp-s1", "ntp", 1, NTP_LR, 3.02)
+    assert run_gate(runs_root, data_root) != 0
+    assert "ntp-s1" in capsys.readouterr().err
+    assert not (runs_root / "pilot_gate.json").exists()
+
+
+def test_seed1_without_seed0_pair(tmp_path, capsys):
+    runs_root, data_root = make_gate_dirs(tmp_path)
+    lr_dir = runs_root / "pilot_lr"
+    write_run(lr_dir / "ntp-lr0.0024-s1", "ntp", 1, 0.0024, 3.02)
+    shutil.rmtree(lr_dir / f"ntp-lr{FLOOR_LR}-s1")
+    assert run_gate(runs_root, data_root) != 0
+    assert "0.0024" in capsys.readouterr().err
+    assert not (runs_root / "pilot_gate.json").exists()
+
+
+def test_out_below_span_base_on_della(tmp_path, monkeypatch, capsys):
+    runs_root, data_root = make_gate_dirs(tmp_path)
+    base = (tmp_path / "base").resolve()
+    base.mkdir()
+    monkeypatch.setattr(pilot, "SPAN_BASE", base)
+    monkeypatch.setenv("SPAN_BASE", str(base))
+    assert run_gate(runs_root, data_root) != 0  # default out is below runs_root
+    assert run_gate(runs_root, data_root, "--out", str(tmp_path / "g.json")) != 0
+    assert str(base) in capsys.readouterr().err
+    assert not (runs_root / "pilot_gate.json").exists()
+    assert not (tmp_path / "g.json").exists()
+    assert run_gate(runs_root, data_root, "--out", str(base / "g.json")) == 0
+    assert (base / "g.json").is_file()

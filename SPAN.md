@@ -459,8 +459,8 @@ Exact T and K in every block avoid remainder confounding for TST. Mean size 4 is
 
 ### Run plan
 
-1. **Pilot runs** (200M NTP-reference tokens, seed 0): NTP, TST-4, Random-exact, Span-entropy, plus the LR check (Section 8) and a second NTP seed to measure the seed-to-seed noise floor. Check throughput, stability, recovery, accounting, and the required grouping diagnostics.
-2. **Gate:** TST-4 must beat NTP on held-out NLL at matched compute by more than the measured NTP noise floor, with stable recovery and correct accounting. If it does not, report the result and stop before main runs.
+1. **Pilot runs** (200M NTP-reference tokens, seed 0): NTP, TST-4, Random-exact, Span-entropy, plus the LR check (Section 8) and a second NTP seed at the reference peak LR 6e-4, run with the LR check, to measure the seed-to-seed noise floor. Check throughput, stability, recovery, accounting, and the required grouping diagnostics.
+2. **Gate:** TST-4 must beat NTP on held-out NLL at matched compute by more than the measured NTP noise floor, with stable recovery and correct accounting. If it does not, report the result and stop before main runs. Stable recovery means that, at the first development evaluation after the grouped phase, each grouped arm's NLL is at most 0.10 nats above NTP seed 0. This margin is a stability check chosen before any pilot data, not a tuned threshold; the gate records the margin it used.
 3. **Main runs** (~1B NTP-reference tokens): the five core arms at seeds 0, 1, 2 (15 runs); the exploratory arms at seed 0; the exploratory iso-data panel below.
 
 ### Primary endpoints
@@ -549,7 +549,10 @@ span/
 │   ├── tst_fixed.yaml
 │   ├── random_exact.yaml
 │   ├── span_shuffled.yaml
-│   └── span_entropy.yaml
+│   ├── span_entropy.yaml
+│   └── pilot/
+│       ├── phase_lr.yaml
+│       └── phase_arms.yaml
 ├── span/
 │   ├── data/
 │   │   ├── corpus.py
@@ -576,12 +579,18 @@ span/
 │   │   └── timing.py
 │   └── analysis/
 │       ├── aggregate.py
+│       ├── pilot.py
 │       └── plots.py
 ├── scripts/
 │   ├── prepare_data.py
 │   ├── fit_scorer.py
+│   ├── partition_diagnostics.py
 │   ├── train.py
 │   ├── evaluate.py
+│   ├── run_matrix.py
+│   ├── select_lr.py
+│   ├── pilot_gate.py
+│   ├── throughput.py
 │   └── reproduce.py
 ├── tests/
 └── results/

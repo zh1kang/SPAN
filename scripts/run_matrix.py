@@ -13,8 +13,9 @@ The run directory is RUNS_ROOT/<phase>/<name>; the runs root must be below SPAN_
 (the hash scripts/train.py computes), and sbatch command, or with --local the scripts/train.py
 command; it writes nothing. --submit runs sbatch from the repository root for every run that is
 not complete and has no queued or running job, and appends each job id to
-RUNS_ROOT/<phase>/ledger.json right after its sbatch. A run directory whose config hash differs
-from the planned hash stops the whole table before any sbatch.
+RUNS_ROOT/<phase>/ledger.json right after its sbatch. --submit needs the runs root and data
+root to be $SPAN_RUNS and $SPAN_DATA_ROOT, the roots slurm/train.sbatch uses. A run directory
+whose config hash differs from the planned hash stops the whole table before any sbatch.
 """
 
 import argparse
@@ -31,6 +32,7 @@ from pathlib import Path
 import numpy as np
 import yaml
 
+from span.analysis.pilot import SPAN_BASE
 from span.data.pipeline import SCORE_INDEX_FILE, data_identity
 from span.training.config import (
     RESOLVED_NAME,
@@ -44,7 +46,6 @@ from span.training.config import (
 from span.training.manifest import MANIFEST_NAME, now, write_json_atomic
 from span.training.trainer import CHECKPOINT_NAME
 
-SPAN_BASE = Path("/scratch/gpfs/JORDANAT/caleb/span")
 REPO = Path(__file__).resolve().parents[1]
 TRAIN_SBATCH = "slurm/train.sbatch"
 LEDGER_NAME = "ledger.json"
@@ -444,12 +445,17 @@ def main(argv: list[str] | None = None) -> int:
         )
     try:
         if args.submit:
-            span_runs = os.environ.get("SPAN_RUNS")
-            if not span_runs or Path(runs_root).resolve() != Path(span_runs).resolve():
-                raise ValueError(
-                    f"--submit needs the runs root to be $SPAN_RUNS={span_runs}, the "
-                    f"folder train.sbatch writes to; got {runs_root}"
-                )
+            # train.sbatch writes below $SPAN_RUNS and reads $SPAN_DATA_ROOT, so the planned
+            # config hashes in the ledger hold only for these roots.
+            roots = (("runs root", runs_root, "SPAN_RUNS"),)
+            roots += (("data root", data_root, "SPAN_DATA_ROOT"),)
+            for what, given, var in roots:
+                env = os.environ.get(var)
+                if not env or Path(given).resolve() != Path(env).resolve():
+                    raise ValueError(
+                        f"--submit needs the {what} to be ${var}={env}, the folder "
+                        f"train.sbatch uses; got {given}"
+                    )
         runs = plan(args.table, runs_root, data_root)
         entries = read_ledger(runs[0].out_dir.parent)
         statuses = run_statuses(runs, queued_job_ids() if entries else None)

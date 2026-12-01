@@ -196,6 +196,8 @@ span_env() {
     export SPAN_DATA_ROOT=$ROOT
     export SPAN_RUNS=$ROOT/runs
     export SPAN_LOGS=$base/logs
+    # scripts/select_lr.py and scripts/pilot_gate.py refuse an output path not below SPAN_BASE.
+    export SPAN_BASE
     if [ -f "$repo/.span_git_commit" ]; then
         SPAN_GIT_COMMIT=$(<"$repo/.span_git_commit") || return 1
         export SPAN_GIT_COMMIT

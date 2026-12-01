@@ -8,6 +8,7 @@ put no timestamp in their output.
 
 import json
 import math
+import os
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,6 +17,8 @@ from span.training.config import PATH_FIELDS, RESOLVED_NAME
 from span.training.manifest import MANIFEST_NAME
 from span.training.trainer import METRICS_NAME
 
+# On Della, slurm/env.sh exports SPAN_BASE; every SPAN file is written below this folder.
+SPAN_BASE = Path("/scratch/gpfs/JORDANAT/caleb/span")
 LR_GRID = (0.0003, 0.0006, 0.0012)
 PILOT_REFERENCE_SOURCE_TOKENS = 200_000_000
 NOISE_FLOOR_UNKNOWN = "noise floor unknown"
@@ -23,16 +26,31 @@ METRIC = "dev filtered nll, final periodic eval"
 COMPUTE_TOLERANCE = 0.01
 GROUPED_ROLES = ("tst", "random_exact", "span_entropy", "span_shuffled")
 SPAN_ROLES = ("span_entropy", "span_shuffled")
-# Gate role -> arm; ntp_s0 and tst come from pilot_lr, the rest from pilot_arms.
+# Gate role -> arm. ntp_s0, tst, ntp_s1, and ntp_s0_floor (NTP seed 0 at the LR of ntp_s1; the
+# same run as ntp_s0 when the LRs agree) come from pilot_lr, the rest from pilot_arms.
 ROLE_ARMS = {
     "ntp_s0": "ntp",
     "tst": "tst",
     "ntp_s1": "ntp",
+    "ntp_s0_floor": "ntp",
     "random_exact": "random_exact",
     "span_entropy": "span_entropy",
     "span_shuffled": "span_shuffled",
 }
 IDENTITY_KEYS = ("prepare_config_hash", "train_stream_sha256", "tokenizer_hash")
+FLOOR_ROLES = ("ntp_s1", "ntp_s0_floor")
+
+
+def check_out_path(path) -> Path:
+    """path, unchanged. With SPAN_BASE in the environment (Della), raises ValueError unless
+    path resolves strictly below SPAN_BASE."""
+    path = Path(path)
+    if os.environ.get("SPAN_BASE"):
+        base = SPAN_BASE.resolve()
+        resolved = path.resolve()
+        if resolved == base or not resolved.is_relative_to(base):
+            raise ValueError(f"output {path} resolves to {resolved}, not below {base}")
+    return path
 
 
 @dataclass(frozen=True)
@@ -275,9 +293,10 @@ def select_lr(runs: Sequence[RunRecord], grid: Sequence[float] = LR_GRID) -> dic
 def gate_runs(
     lr_runs: Sequence[RunRecord], arm_runs: Sequence[RunRecord], decision: Mapping
 ) -> dict[str, RunRecord]:
-    """Gate role -> run: ntp_s0 and tst at the decision LRs from the pilot_lr runs; ntp_s1
-    (optional), random_exact, span_entropy, span_shuffled from the pilot_arms runs, each of
-    which must be at its decision LR. Raises ValueError for a missing, extra, or duplicate run.
+    """Gate role -> run: from the pilot_lr runs, ntp_s0 and tst at the decision LRs and, when
+    an NTP seed 1 run exists, ntp_s1 and ntp_s0_floor (NTP seed 0 at the LR of ntp_s1); from
+    the pilot_arms runs, random_exact, span_entropy, and span_shuffled, each of which must be
+    at grouped_lr. Raises ValueError for a missing, extra, or duplicate run.
     """
     ntp_lr, grouped_lr = float(decision["ntp_lr"]), float(decision["grouped_lr"])
 
@@ -300,21 +319,30 @@ def gate_runs(
             and run.peak_lr == lr_of(run.arm)
         ):
             put("ntp_s0" if run.arm == "ntp" else "tst", run)
-    for run in arm_runs:
-        if run.peak_lr != lr_of(run.arm):
-            raise ValueError(
-                f"run {run.path}: peak_lr {run.peak_lr}, the decision gives {lr_of(run.arm)}"
-            )
-        if run.arm == "ntp" and run.seed == 1:
+        elif run.arm == "ntp" and run.seed == 1:
             put("ntp_s1", run)
-        elif run.arm in SPAN_ROLES + ("random_exact",) and run.seed == 0:
-            put(run.arm, run)
-        else:
+    if "ntp_s1" in roles:
+        floor_lr = roles["ntp_s1"].peak_lr
+        for run in lr_runs:
+            if run.arm == "ntp" and run.seed == 0 and run.peak_lr == floor_lr:
+                put("ntp_s0_floor", run)
+        if "ntp_s0_floor" not in roles:
             raise ValueError(
-                f"run {run.path}: {run.arm} seed {run.seed} is not a gate run"
+                f"missing gate run ntp_s0_floor (ntp seed 0 at {floor_lr}, the LR of "
+                f"{roles['ntp_s1'].path})"
             )
+    for run in arm_runs:
+        if run.arm not in SPAN_ROLES + ("random_exact",) or run.seed != 0:
+            raise ValueError(
+                f"run {run.path}: {run.arm} seed {run.seed} is not a pilot_arms gate run"
+            )
+        if run.peak_lr != grouped_lr:
+            raise ValueError(
+                f"run {run.path}: peak_lr {run.peak_lr}, the decision gives {grouped_lr}"
+            )
+        put(run.arm, run)
     for role, arm in ROLE_ARMS.items():
-        if role not in roles and role != "ntp_s1":
+        if role not in roles and role not in FLOOR_ROLES:
             raise ValueError(f"missing gate run {role} ({arm} at {lr_of(arm)})")
     return roles
 
@@ -328,7 +356,7 @@ def _finite(value) -> bool:
 
 
 def _check_h1(runs: Mapping[str, RunRecord]) -> dict:
-    roles = [r for r in ("ntp_s0", "tst", "ntp_s1") if r in runs]
+    roles = [r for r in ("ntp_s0", "tst", *FLOOR_ROLES) if r in runs]
     problems = {r: _series_problem(runs[r]) for r in roles if _series_problem(runs[r])}
     if problems:
         return {"pass": False, "values": {"errors": problems}, "threshold": None}
@@ -337,13 +365,14 @@ def _check_h1(runs: Mapping[str, RunRecord]) -> dict:
     if "ntp_s1" not in runs:
         threshold = {"noise_floor": None, "status": NOISE_FLOOR_UNKNOWN}
         return {"pass": False, "values": values, "threshold": threshold}
-    s1 = final_dev_nll(runs["ntp_s1"])
-    delta = abs(ntp - s1)
-    values["nll_ntp_s1"] = s1
+    s0, s1 = final_dev_nll(runs["ntp_s0_floor"]), final_dev_nll(runs["ntp_s1"])
+    delta = abs(s0 - s1)
+    values |= {"nll_ntp_s0_floor": s0, "nll_ntp_s1": s1}
     threshold = {
         "noise_floor": delta,
+        "noise_floor_lr": runs["ntp_s1"].peak_lr,
         "status": "measured",
-        "rule": "ntp_minus_tst > noise_floor",
+        "rule": "ntp_minus_tst > noise_floor = |nll_ntp_s0_floor - nll_ntp_s1|",
     }
     return {"pass": ntp - tst > delta, "values": values, "threshold": threshold}
 
