@@ -34,5 +34,7 @@ cd "$SPAN_REPO"
 nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv
 span_check_cuda
 export SPAN_SMOKE_REQUIRE_CUDA=1
+# pytest creates --basetemp with a plain mkdir, so its parent must exist.
+mkdir -p -- "$ROOT/smoke"
 "$SPAN_VENV/bin/python" -m pytest -q -p no:cacheprovider tests/test_cli_e2e.py \
     --basetemp="$ROOT/smoke/$SLURM_JOB_ID"

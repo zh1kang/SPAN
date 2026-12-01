@@ -442,6 +442,8 @@ def test_smoke_and_cpu_jobs_run_their_commands(tmp_path):
         "python -m pytest -q -p no:cacheprovider tests/test_cli_e2e.py "
         f"--basetemp={root}/smoke/5"
     ) in result.stdout
+    # pytest creates --basetemp with a plain mkdir, so its parent must exist.
+    assert (root / "smoke").is_dir()
     result = run_bash([str(repo / "slurm/prepare_data.sbatch")], env, cwd=repo)
     assert f"python scripts/prepare_data.py prepare --root {root}" in result.stdout
     result = run_bash([str(repo / "slurm/fit_scorer.sbatch")], env, cwd=repo)
