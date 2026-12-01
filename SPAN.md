@@ -234,15 +234,27 @@ A lightweight neural scorer may be tested as a secondary variant only if the add
 
 Before consuming token $x_t$, choose whether to append it to the current group or start a new one. Decisions use only scores derived from $x_{<t}$, the public block length $T$ and budget $K$, and previously chosen boundaries. Favor a boundary before high-uncertainty tokens and after previously identified difficult positions. This is a heuristic to encourage short groups around difficult spans, not a guarantee that every high-entropy token becomes a singleton.
 
-**Primary rule: budget-aware threshold.** Let $c_t=\max(a_t,a_{t-1})$ and let $Q$ be the quantile function of $c_t$ on the calibration shard. With 0-indexed tokens and $b$ groups already started, the policy still needs $K-b$ boundaries among the $T-t$ unseen tokens $x_t,\ldots,x_{T-1}$, so its target split rate is
+**Primary rule: feedback threshold.** Let $c_t=\max(a_t,a_{t-1})$ and let $Q$ be the quantile function of $c_t$ on the calibration shard. With 0-indexed tokens and $b$ groups already started, the policy still needs $K-b$ boundaries among the $T-t$ unseen tokens $x_t,\ldots,x_{T-1}$. The public schedule $b^*(t)=Kt/T$ gives the deviation $e_t=b-b^*(t)$, which uses only earlier decisions. The split rate is
 
 $$
-\pi_t=\frac{K-b}{T-t},\qquad \text{prefer a split if } c_t\geq Q(1-\pi_t).
+\pi_t=\operatorname{clip}\!\left(\frac{K-b}{T-t}\,\exp\!\left(-\gamma\,\frac{e_t}{\sqrt{K}}\right),\ p_{\min},\ 1\right),\qquad \text{prefer a split if } c_t\geq Q(1-\pi_t).
 $$
 
-The threshold rises when the policy is ahead of budget and falls when it is behind, so boundaries are spent at the required rate across the block rather than forced at its end. Store $Q$ as a fixed lookup table. Ties among discrete n-gram scores are absorbed by the budget feedback; do not add random tie-breaking.
+The threshold rises when the policy is ahead of the schedule and falls when it is behind, so boundaries are spent across the block rather than forced at its end. $\pi_t$ depends only on $(t,b,T,K,\gamma)$, never on a score; scores enter only through $c_t$. Store $Q$ as a fixed lookup table. Ties among discrete n-gram scores are absorbed by the feedback; do not add random tie-breaking.
+
+*Reason.* The budget rule below ($\gamma=0$) sets the voluntary rate to $(K-b)/(T-t)$ and ignores splits that $S_{\max}$ forces when a group is full. Those extra splits spend the budget early, the rate then falls, groups grow to $S_{\max}$, and feasibility forces the boundaries at the block end. On real train-block entropy (5.63M blocks, $T=1024$, $K=256$, $S_{\max}=8$) the budget rule failed the partition gate: first-half group fraction 0.579 (limit 0.55), forced rate 0.207 (limit 0.15), forced rate 0.06 in bins 1-9 and 0.81 in bin 16, boundary density 0.307 in bin 1 and 0.151 in bin 16, 42.0% of groups of size 1 and 30.7% of size 8.
+
+*No forced-split estimate.* $e_t$ counts every earlier split, forced or voluntary, so the exponential term corrects for forced splits without a model of them, and the rate has no subtracted forced-split term ($f_t=0$). Evidence on synthetic scores ($T=1024$, $K=256$, $S_{\max}=8$, 512 blocks, table fit on a separate draw of the same process; `tests/test_partition.py::test_feedback_synthetic_gate`): with $\gamma=4$, first-half fraction 0.504 and forced rate 0.075 on iid uniform scores, 0.506 and 0.093 on Gaussian AR(1) scores with $\rho=0.9$. The budget rule on the same scores gives 0.581 and 0.199 (iid; 43.3% size 1, 31.3% size 8, close to the real failure) and 0.607 and 0.295 (AR(1)).
+
+*Gain.* The default $\gamma=4$ is the smallest value in $\{0, 0.5, 1, 2, 4, 8, 16\}$ that gives $|\text{first-half fraction}-0.5|\le 0.03$ and forced rate $\le 0.10$ on both synthetic processes (`test_feedback_default_gain_selected`). A larger $\gamma$ holds boundaries closer to the schedule and leaves less room for content. The run value is chosen on the calibration shard (`scripts/partition_diagnostics.py --split calibration --rule feedback --gain ...`, smallest grid value that passes the gate), never on train data, and set as `span.feedback_gain`; the train-split gate is then rerun with it. $\gamma$ enters the run config hash.
+
+*Floor.* $p_{\min}=2^{-12}$, the step of the default 4,097-level table: every rate in $(0,p_{\min}]$ selects the same level, so the floor keeps $\pi_t$ positive without changing a threshold of that table. With $\gamma=0$ the feedback rule equals the budget rule.
+
+**Ablation: budget threshold.** $\gamma=0$: $\pi_t=(K-b)/(T-t)$.
 
 **Ablation: fixed threshold.** Use the constant $\tau=Q(1-K/T)$ in place of $Q(1-\pi_t)$.
+
+Span-shuffled uses the same rule and $\gamma$ as Span-entropy.
 
 Let $s$ be the current group length and $r$ the number of source tokens remaining **after** a candidate action. Given updated state $(b',s')$, the number of required future groups is $g=K-b'$. The action is feasible if
 
@@ -254,10 +266,10 @@ $$
 The lower bound ensures there are enough tokens to start every remaining group; the upper bound ensures the remaining groups have enough capacity. The condition $g\geq 0$ already excludes a split when $b=K$, and $s'\leq S_{\max}$ excludes an append to a full group; no separate checks are needed.
 
 ```python
-def partition_causal(tokens, scores, K, max_size, quantile):
+def partition_causal(tokens, scores, K, max_size, quantile, gain, p_min=2**-12):
     """scores[t] must depend only on tokens[:t].
     quantile(p) is the calibrated (1 - p)-quantile of max(scores[t], scores[t-1]).
-    tokens excludes BOS; each returned pair is a half-open interval.
+    tokens excludes BOS; each returned pair is a half-open interval. gain = 0 is the budget rule.
     """
     T = len(tokens)
     assert 1 <= K <= T <= K * max_size
@@ -275,7 +287,9 @@ def partition_causal(tokens, scores, K, max_size, quantile):
         can_split = feasible(b + 1, 1, remaining)
         assert can_append or can_split
         forced += not (can_append and can_split)
-        rate = (K - b) / (T - t)  # boundaries still needed per unseen token
+        base = (K - b) / (T - t)  # boundaries still needed per unseen token
+        e = b - K * t / T  # groups started minus the schedule K t / T
+        rate = min(max(base * math.exp(-gain * e / math.sqrt(K)), p_min), 1.0)
         prefer_split = max(scores[t], scores[t - 1]) >= quantile(rate)
         if can_split and (prefer_split or not can_append):
             starts.append(t)
@@ -287,7 +301,7 @@ def partition_causal(tokens, scores, K, max_size, quantile):
     return list(zip(starts, ends)), forced
 ```
 
-**Required diagnostics** for every grouped arm: the forced-decision rate (decisions where only one action is feasible), overall and by block position; and mean group size and boundary density by position across the block (16 equal bins). Large forced rates or a trend in group size across the block mean that feasibility, not content, drives allocation.
+**Required diagnostics** for every grouped arm: the forced-decision count and rate (decisions where only one action is feasible), overall and by block position, split into forced splits and forced appends; and mean group size and boundary density by position across the block (16 equal bins). Large forced rates or a trend in group size across the block mean that feasibility, not content, drives allocation.
 
 This primary partitioner requires $O(T)$ decisions after score computation and gives exactly $K$ groups. A dynamic-programming optimizer with access to the entire block could optimize a surrogate segmentation objective under an exact group budget, but would use future information. If implemented, label it as a noncausal exploratory oracle, never the primary method. Its bag objective and recovery results cannot establish that causal allocation works.
 
@@ -387,7 +401,8 @@ span:
   mean_group_size: 4
   max_group_size: 8  # 2 x mean; mean size 2 uses 4
   boundary_policy: causal_ngram_entropy
-  threshold: budget_quantile  # fixed_quantile is an ablation
+  threshold: feedback  # budget and fixed are ablations
+  feedback_gain: 4.0  # synthetic default; the run value is chosen on the calibration shard
   scorer_fit: held_apart_shard
   grouped_compute_fraction: 0.30
   pooling: mean
@@ -427,7 +442,7 @@ Evaluate ordinary NTP at fixed compute checkpoints
 | TST-4 | Fixed groups of four, then singletons | Group CE | Main fixed baseline | 3 (core) |
 | Random-exact | Length vector drawn uniformly from all valid vectors at $(T,K,S_{\max})$, then singletons | Group CE | Controls for variability without content adaptation | 3 (core) |
 | Span-shuffled | Span-entropy partitioner on the scores of a different training block | Group CE | Main length-distribution control: same scores and partitioner, no alignment with the text | 3 (core) |
-| Span-entropy | Causal entropy, budget-aware threshold, exact K | Group CE | Primary proposed method | 3 (core) |
+| Span-entropy | Causal entropy, feedback threshold, exact K | Group CE | Primary proposed method | 3 (core) |
 | TST-2 | Fixed groups of two, then singletons | Group CE | Fixed superposition at mean size 2 | 1 (exploratory) |
 | Span-surprise | Lagged surprise, exact K | Group CE | Alternative difficulty proxy | 1 (exploratory) |
 | Span-repetition | Prefix repetition/novelty proxy, exact K | Group CE | Compression-inspired control | 1 (exploratory) |
@@ -436,7 +451,7 @@ Evaluate ordinary NTP at fixed compute checkpoints
 
 **Random-exact.** Let $N(n,k)$ count length vectors of $k$ parts in $[1,S_{\max}]$ summing to $n$, with $N(0,0)=1$ and $N(n,k)=\sum_{s=1}^{S_{\max}}N(n-s,k-1)$. Draw $s_1$ with probability $N(T-s_1,K-1)/N(T,K)$ and continue on the remainder. Use exact integer or log-space counts. Seed each block's draw from the run seed and block index.
 
-**Span-shuffled.** Apply the Span-entropy partitioner and quantile table unchanged, but feed it the score sequence of another training block chosen by a fixed, seeded derangement. Its length process matches Span-entropy in distribution, so it separates content alignment from the length distribution. Report actual length histograms and their divergence from Span-entropy for Span-shuffled, Random-exact, and Random-hist.
+**Span-shuffled.** Apply the Span-entropy partitioner (same rule and gain) and quantile table unchanged, but feed it the score sequence of another training block chosen by a fixed, seeded derangement. Its length process matches Span-entropy in distribution, so it separates content alignment from the length distribution. Report actual length histograms and their divergence from Span-entropy for Span-shuffled, Random-exact, and Random-hist.
 
 For Random-hist, collect feasible length vectors from an independent calibration set at each `(T,K,Smax)`, choose a vector independently of the current text, and permute its lengths. A stronger offline diagnostic randomizes each adaptive length vector on the same source block; it uses information from the full block and is not a causal control.
 
@@ -591,7 +606,7 @@ Training runs on Princeton's Della cluster.
 
 | Area | Required checks |
 |---|---|
-| Partitioning | Exactly K nonempty contiguous groups; full coverage; no overlaps; maximum size respected; deterministic policy; K=T and K=1 edge cases; exhaustive small cases (all T≤12, K≤6, Smax≤5) and random large cases for both the budget-aware and fixed-threshold rules; forced-decision counter matches a brute-force count; budget-aware split rate on calibration data matches K/T |
+| Partitioning | Exactly K nonempty contiguous groups; full coverage; no overlaps; maximum size respected; deterministic policy; K=T and K=1 edge cases; exhaustive small cases (all T≤12, K≤6, Smax≤5) and random large cases for the feedback, budget, and fixed rules; forced-decision counter matches a brute-force count; feedback rule equals a scalar reference of its formula, equals the budget rule at gain 0, and on synthetic iid and AR(1) scores keeps the first-half group fraction within 0.50 ± 0.03 and the forced rate ≤ 0.10 where the budget rule does not; calibrated split rate at K/T matches K/T |
 | Controls | Random-exact sampler matches the uniform distribution over enumerated valid length vectors on small cases; Span-shuffled never uses the current block's scores |
 | Causality | Future-suffix modifications cannot change prior boundary decisions or logits at completed prefix groups; test scorer prefix invariance separately |
 | Leakage | Scorer shard, calibration shard, training stream, development, and test sets are disjoint by document ID, content hash, and near-duplicate check; changing training-stream documents before fitting leaves the scorer artifact bit-identical; positive control: a scorer fit with the scored block included gives lower entropy at that block's once-seen contexts, so the test detects the leak it guards against |
@@ -647,3 +662,4 @@ The TST description in this document is checked against the paper PDF (code list
 - TST: faithful reproduction defined (Section 6.1), with its paired NTP run and EOS-separated packing labeled as an assumption; deviations listed (Section 6.2).
 - Related work: added Patch-Level Training, H-Net, and AdaMTP (the last two marked for a bibliographic check); 2610.22100 updated to v2 with a weaker role; Nous URL changed to `.com`; the note that the full paper was not retrievable is removed.
 - Della execution section added (Section 12.1); correctness tests extended for controls, leakage, and DDP.
+- Partitioning: the feedback threshold replaces the budget-aware threshold as the primary rule, because the budget rule spends its budget early when $S_{\max}$ forces splits (real-score gate failed: first-half group fraction 0.579, forced rate 0.207); the budget and fixed thresholds are ablations; Span-shuffled uses the same rule and gain; forced-decision counts by position, split into forced splits and appends, are required diagnostics.

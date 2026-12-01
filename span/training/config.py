@@ -14,7 +14,7 @@ from pathlib import Path
 
 import yaml
 
-from span.grouping.partition import RULES
+from span.grouping.partition import FEEDBACK_GAIN, RULES
 from span.grouping.pooling import POOLING_MODES
 from span.model import TransformerConfig
 from span.training.objectives import POSITION_MODES
@@ -84,7 +84,8 @@ class SpanConfig:
     max_group_size: int = 8
     grouped_compute_fraction: float = 0.30
     boundary_policy: str = "causal_ngram_entropy"
-    threshold: str = "budget"
+    threshold: str = "feedback"
+    feedback_gain: float = FEEDBACK_GAIN
     pooling: str = "mean"
     loss_weighting: str = "source_token"
     position_mode: str = "latent"
@@ -288,6 +289,11 @@ def _validate(cfg: RunConfig) -> None:
         )
     _choice(sp.boundary_policy, BOUNDARY_POLICIES, "span.boundary_policy")
     _choice(sp.threshold, RULES, "span.threshold")
+    _check(
+        math.isfinite(sp.feedback_gain) and sp.feedback_gain >= 0,
+        "span.feedback_gain",
+        f"must be finite and >= 0, got {sp.feedback_gain}",
+    )
     _choice(sp.pooling, POOLING_MODES, "span.pooling")
     _choice(sp.loss_weighting, LOSS_WEIGHTINGS, "span.loss_weighting")
     _choice(sp.position_mode, POSITION_MODES, "span.position_mode")

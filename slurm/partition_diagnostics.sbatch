@@ -1,10 +1,13 @@
 #!/bin/bash
-# Partition the cached train-block entropy with the budget and fixed rules and write
-# $SPAN_DATA_ROOT/reports/partition_diagnostics.json with the gate (CPU only, offline).
-# Submit from $SPAN_REPO after fit_scorer.sbatch:
-#     sbatch slurm/partition_diagnostics.sbatch [--num-blocks N] [--K 256] [--smax 8] [--bins 16]
-# The script reads one score-cache shard at a time. The CPU, memory, and time requests are
-# starting values, not measured needs.
+# Partition split entropy with each causal rule and gain and write
+# $SPAN_DATA_ROOT/reports/partition_diagnostics_<split>.json with a gate per run (CPU only,
+# offline). Submit from $SPAN_REPO after fit_scorer.sbatch:
+#     sbatch slurm/partition_diagnostics.sbatch [--split train|calibration]
+#         [--rule feedback budget fixed] [--gain G ...] [--num-blocks N] [--K 256] [--smax 8]
+#         [--bins 16]
+# --split train reads one score-cache shard at a time; --split calibration rescores the
+# calibration blocks with scorer/scorer.npz. --gain applies only to the feedback rule. The CPU,
+# memory, and time requests are starting values, not measured needs.
 # Slurm opens the log files below (literal paths in $SPAN_LOGS) before this script runs;
 # run slurm/setup_env.sh once first, because it creates that folder.
 #SBATCH --job-name=span-partition-diag

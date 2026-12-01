@@ -1,4 +1,6 @@
 from span.grouping.partition import (
+    FEEDBACK_GAIN,
+    P_MIN,
     RULES,
     Partition,
     QuantileTable,
@@ -15,6 +17,8 @@ from span.grouping.random_controls import (
 )
 
 __all__ = [
+    "FEEDBACK_GAIN",
+    "P_MIN",
     "RULES",
     "Partition",
     "QuantileTable",

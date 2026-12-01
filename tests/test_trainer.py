@@ -33,6 +33,7 @@ from torch.utils._python_dispatch import TorchDispatchMode
 from span.data import ArrayBlockStream, StreamExhaustedError
 from span.evaluation import timing
 from span.grouping import (
+    FEEDBACK_GAIN,
     causal_partition,
     derangement,
     fixed_partition,
@@ -366,13 +367,33 @@ def test_partition_policy_by_arm(arm):
     elif arm == "span_shuffled":
         donors = derangement(len(scores.array), 7)
         expected = span_shuffled_partition(
-            scores.array, indices, donors, 4, 8, scores.table, "budget"
+            scores.array, indices, donors, 4, 8, scores.table, "feedback", FEEDBACK_GAIN
         ).lengths
     else:
         expected = causal_partition(
-            scores.array[indices], 4, 8, scores.table, "budget"
+            scores.array[indices], 4, 8, scores.table, "feedback", FEEDBACK_GAIN
         ).lengths
     np.testing.assert_array_equal(lengths, expected)
+
+
+@pytest.mark.parametrize("arm", ["span_entropy", "span_shuffled"])
+def test_partition_policy_passes_rule_and_gain(arm):
+    """Both span arms partition with cfg.span.threshold and cfg.span.feedback_gain."""
+    scores = arm_inputs(arm)["scores"]
+    indices = np.arange(N_BLOCKS)
+    tokens = block_tokens()[indices]
+    rows = indices if arm == "span_entropy" else derangement(N_BLOCKS, 7)[indices]
+    lengths = {}
+    for rule, gain in [("feedback", 0.5), ("feedback", FEEDBACK_GAIN), ("budget", 0.5)]:
+        cfg = tiny_config(arm, span={"threshold": rule, "feedback_gain": gain})
+        policy = make_partition_policy(arm, cfg, 7, scores=scores)
+        lengths[rule, gain] = policy(indices, tokens, 4, 8).lengths
+        expected = causal_partition(scores.array[rows], 4, 8, scores.table, rule, gain)
+        np.testing.assert_array_equal(lengths[rule, gain], expected.lengths)
+    # Positive control: the gain reaches the partitioner.
+    assert not np.array_equal(
+        lengths["feedback", 0.5], lengths["feedback", FEEDBACK_GAIN]
+    )
 
 
 def test_partition_policy_errors(tmp_path):

@@ -14,5 +14,5 @@ training:
 span:
   mean_group_size: 4
   max_group_size: 8
-  threshold: budget
+  threshold: feedback  # budget and fixed are ablations; feedback_gain defaults to FEEDBACK_GAIN
   boundary_policy: causal_ngram_entropy

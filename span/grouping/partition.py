@@ -1,8 +1,16 @@
+import math
 from dataclasses import dataclass
 
 import numpy as np
 
-RULES = ("budget", "fixed")
+RULES = ("feedback", "budget", "fixed")
+# Smallest gain in (0, 0.5, 1, 2, 4, 8, 16) that passes the synthetic iid and AR(1) gate
+# (tests/test_partition.py::test_feedback_default_gain_selected); the run value is chosen on the
+# calibration shard (SPAN.md 5.3).
+FEEDBACK_GAIN = 4.0
+# Floor of the feedback rate: 1/4096 is the step of the default 4097-level table, so every rate
+# in (0, P_MIN] selects the same level and the floor changes no threshold of that table.
+P_MIN = 2.0**-12
 
 
 def _readonly(array: np.ndarray) -> np.ndarray:
@@ -108,16 +116,33 @@ def _feasible(K, smax, b_new, s_new, remaining):
     )
 
 
+def _check_gain(gain) -> float:
+    if isinstance(gain, bool) or not isinstance(
+        gain, int | float | np.integer | np.floating
+    ):
+        raise TypeError(f"gain must be a number, got {gain!r}")
+    if not (math.isfinite(gain) and gain >= 0):
+        raise ValueError(f"gain must be finite and >= 0, got {gain}")
+    return float(gain)
+
+
 def causal_partition(
-    scores: np.ndarray, K: int, smax: int, table: QuantileTable, rule: str = "budget"
+    scores: np.ndarray,
+    K: int,
+    smax: int,
+    table: QuantileTable,
+    rule: str = "feedback",
+    gain: float = FEEDBACK_GAIN,
 ) -> Partition:
     """Exact-K causal partition (SPAN.md 5.3) of each row of scores [B, T].
 
     scores[:, t] must depend only on x_<t. The decision before x_t reads scores[:, :t+1], the
-    public T, K, smax, the frozen table, and earlier decisions; there is no RNG and no tie-break.
+    public T, K, smax, the frozen table, gain, and earlier decisions; there is no RNG and no
+    tie-break. gain is used only by the feedback rule.
     """
     if rule not in RULES:
         raise ValueError(f"rule must be one of {RULES}, got {rule!r}")
+    gain = _check_gain(gain)
     scores = _check_scores(scores)
     batch, T = scores.shape
     T, K, smax = check_budget(T, K, smax)
@@ -133,10 +158,16 @@ def causal_partition(
         can_append = _feasible(K, smax, b, s + 1, remaining)
         can_split = _feasible(K, smax, b + 1, 1, remaining)
         forced[:, t] = ~(can_append & can_split)
-        if rule == "budget":
-            threshold = table.threshold((K - b) / (T - t))
-        else:
+        if rule == "fixed":
             threshold = fixed_threshold
+        else:
+            rate = (K - b) / (T - t)
+            if rule == "feedback":
+                deviation = b - K * t / T  # groups started minus the schedule K t / T
+                rate = np.clip(
+                    rate * np.exp(-gain * deviation / np.sqrt(K)), P_MIN, 1.0
+                )
+            threshold = table.threshold(rate)
         prefer = np.maximum(scores[:, t], scores[:, t - 1]) >= threshold
         split = can_split & (prefer | ~can_append)
         is_start[:, t] = split

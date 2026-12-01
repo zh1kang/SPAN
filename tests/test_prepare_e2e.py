@@ -16,6 +16,7 @@ from span.data.blocks import open_blocks
 from span.data.corpus import ROOT_ENV_VARS, SPLITS, doc_key
 from span.data.manifests import SplitManifest, check_all_disjoint, sha256_file
 from span.data.pipeline import fit_scorer_cache, prepare
+from span.grouping import FEEDBACK_GAIN
 from span.grouping.scores import blocks_digest, load_score_cache, load_scorer
 
 REPO = Path(__file__).resolve().parents[1]
@@ -261,17 +262,131 @@ def test_partition_diagnostics_end_to_end(scored):
         "partition_diagnostics.py", "--root", root, "--K", K, "--smax", 8, "--bins", 4
     )
     assert result.returncode == 0, result.stderr
-    report = json.loads((root / "reports" / "partition_diagnostics.json").read_text())
+    report = json.loads(
+        (root / "reports" / "partition_diagnostics_train.json").read_text()
+    )
     n = len(open_blocks(root / "data" / "blocks" / "train_blocks.npy"))
-    for rule in ("budget", "fixed"):
-        d = report["rules"][rule]
+    index = json.loads((root / "scorer" / "score_cache" / "index.json").read_text())
+    assert report["split"] == "train" and report["num_blocks"] == n
+    assert report["signal"] == "entropy"
+    assert report["scorer_hash"] == index["scorer_hash"]
+    assert report["blocks_sha256"] == index["train_blocks_sha256"]
+    assert report["quantile_table_sha256"] == index["quantile_table_sha256"]
+    assert [(r["rule"], r["gain"]) for r in report["runs"]] == [
+        ("feedback", FEEDBACK_GAIN),
+        ("budget", None),
+        ("fixed", None),
+    ]
+    for run in report["runs"]:
+        d = run["diagnostics"]
         assert d["K"] == K and d["T"] == T and d["blocks"] == n and d["bins"] == 4
         assert sum(d["size_histogram"]) == n * K
         assert d["exact_k"] is True
         assert 0.0 <= d["forced_rate"] <= 1.0
-    gate = report["gate"]
-    assert set(gate) >= {"values", "thresholds", "pass"}
-    assert gate["values"]["forced_rate"] == report["rules"]["budget"]["forced_rate"]
+        assert d["forced_count"] == round(d["forced_rate"] * n * (T - 1))
+        gate = run["gate"]
+        assert set(gate) >= {"values", "thresholds", "pass"}
+        assert gate["values"]["forced_rate"] == d["forced_rate"]
+    assert "feedback" in result.stdout and "budget" in result.stdout
+
+
+def calibration_entropy(root):
+    blocks = np.asarray(
+        open_blocks(root / "data" / "blocks" / "calibration_blocks.npy")
+    )
+    scorer = load_scorer(root / "scorer" / "scorer.npz")
+    entropy = scores_module.score_blocks(scorer, blocks).entropy
+    return entropy.astype(np.float16).astype(np.float64)
+
+
+def test_partition_diagnostics_calibration_split(scored, tmp_path):
+    from span.evaluation.diagnostics import (
+        partition_diagnostics,
+        run_partition_diagnostics,
+    )
+    from span.grouping import QuantileTable, causal_partition
+
+    root = scored
+    K = T // 4
+    result = run_script(
+        "partition_diagnostics.py",
+        "--root",
+        root,
+        "--split",
+        "calibration",
+        "--rule",
+        "feedback",
+        "--gain",
+        0.5,
+        1.0,
+        "--num-blocks",
+        2,
+        "--K",
+        K,
+        "--bins",
+        4,
+    )
+    assert result.returncode == 0, result.stderr
+    report = json.loads(
+        (root / "reports" / "partition_diagnostics_calibration.json").read_text()
+    )
+    manifest = json.loads((root / "data" / "prepare_manifest.json").read_text())
+    index = json.loads((root / "scorer" / "score_cache" / "index.json").read_text())
+    assert report["split"] == "calibration" and report["num_blocks"] == 2
+    assert (
+        report["blocks_sha256"]
+        == (manifest["files"]["data/blocks/calibration_blocks.npy"])
+    )
+    assert report["quantile_table_sha256"] == index["quantile_table_sha256"]
+    assert report["scorer_hash"] == index["scorer_hash"]
+    assert [(r["rule"], r["gain"]) for r in report["runs"]] == [
+        ("feedback", 0.5),
+        ("feedback", 1.0),
+    ]
+    entropy = calibration_entropy(root)
+    table = QuantileTable(np.load(root / "scorer" / "quantile_table.npy"))
+    np.testing.assert_array_equal(QuantileTable.fit(entropy).levels, table.levels)
+    for run in report["runs"]:
+        assert run["diagnostics"]["blocks"] == 2
+        p = causal_partition(entropy[:2], K, 8, table, "feedback", run["gain"])
+        assert run["diagnostics"] == json.loads(
+            json.dumps(partition_diagnostics(p, T, 4, 8))
+        )
+        assert "pass" in run["gate"]
+
+    copy = tmp_path / "copy"
+    shutil.copytree(root, copy)
+    scorer_path = copy / "scorer" / "scorer.npz"
+    original = scorer_path.read_bytes()
+    scorer_path.write_bytes(original + b"\0")
+    with pytest.raises(ValueError, match="scorer"):
+        run_partition_diagnostics(copy, num_blocks=2, K=K, bins=4, split="calibration")
+    scorer_path.write_bytes(original)
+    blocks_path = copy / "data" / "blocks" / "calibration_blocks.npy"
+    data = bytearray(blocks_path.read_bytes())
+    data[-1] ^= 1
+    blocks_path.write_bytes(bytes(data))
+    with pytest.raises(ValueError, match="calibration"):
+        run_partition_diagnostics(copy, num_blocks=2, K=K, bins=4, split="calibration")
+    with pytest.raises(ValueError, match="num_blocks"):
+        run_partition_diagnostics(root, num_blocks=10**9, K=K, split="calibration")
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--rule", "learned"],
+        ["--split", "dev"],
+        ["--gain", "-1"],
+        ["--gain", "nan"],
+    ],
+)
+def test_partition_diagnostics_bad_args(scored, args):
+    result = run_script(
+        "partition_diagnostics.py", "--root", scored, "--K", T // 4, *args
+    )
+    assert result.returncode != 0
+    assert not (scored / "reports" / "partition_diagnostics_dev.json").exists()
 
 
 def test_reproducible_prepare(prepared, tmp_path):

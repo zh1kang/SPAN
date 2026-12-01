@@ -10,8 +10,10 @@ import yaml
 from conftest import config_dict, merge, root_config_dict, tiny_config
 
 from span.data.pipeline import data_identity
+from span.grouping import FEEDBACK_GAIN
 from span.training.config import (
     ARMS,
+    SpanConfig,
     config_from_dict,
     config_hash,
     dump_resolved,
@@ -43,6 +45,36 @@ def load_train_script():
     return load_script("train")
 
 
+def test_span_defaults():
+    assert SpanConfig().threshold == "feedback"
+    assert SpanConfig().feedback_gain == FEEDBACK_GAIN
+    cfg = config_from_dict(_merge({"span": {"feedback_gain": "2.5"}}))
+    assert cfg.span.feedback_gain == 2.5
+    assert (
+        config_from_dict(_merge({"span": {"feedback_gain": 0}})).span.feedback_gain
+        == 0.0
+    )
+
+
+def test_span_arms_share_partition_rule():
+    """Span-shuffled must use the same rule and gain as Span-entropy (SPAN.md 9)."""
+    loaded = {
+        arm: load_config(ROOT / "configs" / f"{arm}.yaml", overrides=RUN_DATA).span
+        for arm in ("span_entropy", "span_shuffled")
+    }
+    for span in loaded.values():
+        assert span.threshold == "feedback"
+    assert loaded["span_entropy"].feedback_gain == loaded["span_shuffled"].feedback_gain
+    raw = {
+        arm: yaml.safe_load((ROOT / "configs" / f"{arm}.yaml").read_text())["span"]
+        for arm in loaded
+    }
+    assert raw["span_entropy"]["threshold"] == raw["span_shuffled"]["threshold"]
+    assert raw["span_entropy"].get("feedback_gain") == raw["span_shuffled"].get(
+        "feedback_gain"
+    )
+
+
 def test_shipped_configs_present():
     assert [p.stem for p in CONFIGS] == sorted(EXPECTED)
 
@@ -56,7 +88,8 @@ def test_load_each_shipped_config(path):
     assert cfg.arm == arm
     assert cfg.span.grouped_compute_fraction == fraction
     assert (cfg.span.mean_group_size, cfg.span.max_group_size) == (4, 8)
-    assert cfg.span.threshold == "budget"
+    assert cfg.span.threshold == "feedback"
+    assert cfg.span.feedback_gain == FEEDBACK_GAIN
     assert cfg.span.boundary_policy == "causal_ngram_entropy"
     assert cfg.span.pooling == "mean"
     assert cfg.span.loss_weighting == "source_token"
@@ -142,6 +175,12 @@ def _merge(update):
         ({"span": {"grouped_compute_fraction": 1.5}}, "span.grouped_compute_fraction"),
         ({"span": {"grouped_compute_fraction": 0.0}}, "span.grouped_compute_fraction"),
         ({"span": {"threshold": "budget_quantile"}}, "span.threshold"),
+        ({"span": {"feedback_gain": -1.0}}, "span.feedback_gain"),
+        ({"span": {"feedback_gain": "abc"}}, "span.feedback_gain"),
+        ({"span": {"feedback_gain": ".nan"}}, "span.feedback_gain"),
+        ({"span": {"feedback_gain": float("nan")}}, "span.feedback_gain"),
+        ({"span": {"feedback_gain": float("inf")}}, "span.feedback_gain"),
+        ({"span": {"feedback_gain": True}}, "span.feedback_gain"),
         ({"span": {"pooling": "max"}}, "span.pooling"),
         ({"span": {"loss_weighting": "uniform"}}, "span.loss_weighting"),
         ({"span": {"position_mode": "absolute"}}, "span.position_mode"),
@@ -222,6 +261,7 @@ ALTERNATIVES = {
     ("model", "n_heads"): 8,
     ("span", "mean_group_size"): 2,
     ("span", "threshold"): "fixed",
+    ("span", "feedback_gain"): 0.5,
     ("span", "pooling"): "sqrt",
     ("span", "loss_weighting"): "equal_group",
     ("span", "position_mode"): "end",
@@ -270,7 +310,7 @@ def test_hash_changes_with_any_field():
     leaves = [
         path for path, _ in _leaf_paths(base) if path not in FIXED_BY_ARM | PATH_LEAVES
     ]
-    assert len(leaves) == 33
+    assert len(leaves) == 34
     for path, value in _leaf_paths(base):
         if path in FIXED_BY_ARM:
             continue

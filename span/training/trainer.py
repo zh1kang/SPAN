@@ -83,7 +83,7 @@ def make_partition_policy(
     """
     if arm not in ARMS:
         raise ValueError(f"unknown arm {arm!r}; expected one of {ARMS}")
-    rule = cfg.span.threshold
+    rule, gain = cfg.span.threshold, cfg.span.feedback_gain
     if arm == "ntp":
         return None
     if arm == "tst":
@@ -122,10 +122,10 @@ def make_partition_policy(
     if arm == "span_shuffled":
         donors = derangement(scores.array.shape[0], seed)
         return lambda indices, tokens, K, smax: span_shuffled_partition(
-            scores.array, indices, donors, K, smax, scores.table, rule
+            scores.array, indices, donors, K, smax, scores.table, rule, gain
         )
     return lambda indices, tokens, K, smax: causal_partition(
-        np.asarray(scores.array[indices]), K, smax, scores.table, rule
+        np.asarray(scores.array[indices]), K, smax, scores.table, rule, gain
     )
 
 

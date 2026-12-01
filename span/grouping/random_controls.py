@@ -3,6 +3,7 @@ from functools import lru_cache
 import numpy as np
 
 from span.grouping.partition import (
+    FEEDBACK_GAIN,
     Partition,
     QuantileTable,
     _check_int,
@@ -111,7 +112,8 @@ def span_shuffled_partition(
     K: int,
     smax: int,
     table: QuantileTable,
-    rule: str = "budget",
+    rule: str = "feedback",
+    gain: float = FEEDBACK_GAIN,
 ) -> Partition:
     """Partition block i with the scores of block donor_of[i]; never reads block i's own row.
 
@@ -129,7 +131,7 @@ def span_shuffled_partition(
         raise ValueError(f"donor_of values must be in [0, {num_blocks})")
     if (donors == indices).any():
         raise ValueError("donor_of has a fixed point at a requested block")
-    return causal_partition(block_scores[donors], K, smax, table, rule)
+    return causal_partition(block_scores[donors], K, smax, table, rule, gain)
 
 
 def random_hist_partition(

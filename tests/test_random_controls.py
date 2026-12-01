@@ -8,6 +8,7 @@ import pytest
 from test_partition import check_invariants
 
 from span.grouping import (
+    FEEDBACK_GAIN,
     RULES,
     QuantileTable,
     causal_partition,
@@ -203,19 +204,31 @@ def test_span_shuffled_ignores_current_block(rule, table):
         span_shuffled_partition(block_scores, idx, np.full(N, N), K, smax, table, rule)
 
 
+@pytest.mark.parametrize("gain", [FEEDBACK_GAIN, 0.5])
 @pytest.mark.parametrize("rule", RULES)
-def test_span_shuffled_matches_partitioner(rule, table):
+def test_span_shuffled_matches_partitioner(rule, gain, table):
     rng = np.random.default_rng(202)
     N, T, K, smax = 64, 256, 64, 8
     block_scores = rng.random((N, T))
     donor_of = derangement(N, 11)
     np.testing.assert_array_equal(donor_of, derangement(N, 11))
     idx = rng.permutation(N)[:20]
-    p = span_shuffled_partition(block_scores, idx, donor_of, K, smax, table, rule)
+    p = span_shuffled_partition(block_scores, idx, donor_of, K, smax, table, rule, gain)
     check_invariants(p, T, K, smax)
-    q = causal_partition(block_scores[donor_of[idx]], K, smax, table, rule)
+    q = causal_partition(block_scores[donor_of[idx]], K, smax, table, rule, gain)
     np.testing.assert_array_equal(p.lengths, q.lengths)
     np.testing.assert_array_equal(p.forced, q.forced)
+    if rule == "feedback" and gain != FEEDBACK_GAIN:
+        default = span_shuffled_partition(block_scores, idx, donor_of, K, smax, table)
+        assert not np.array_equal(default.lengths, p.lengths)
+    with pytest.raises(ValueError, match="gain"):
+        span_shuffled_partition(block_scores, idx, donor_of, K, smax, table, rule, -1.0)
+
+
+def test_span_shuffled_defaults():
+    params = inspect.signature(span_shuffled_partition).parameters
+    assert params["rule"].default == "feedback"
+    assert params["gain"].default == FEEDBACK_GAIN
 
 
 def test_random_hist():
