@@ -1,0 +1,30 @@
+[project]
+name = "span"
+version = "0.1.0"
+description = "Content-aware token superposition study"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy",
+    "torch",
+]
+
+[dependency-groups]
+dev = [
+    "pytest",
+    "ruff",
+]
+
+[build-system]
+requires = ["uv_build>=0.8.22,<0.9"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-root = ""
+
+[tool.ruff]
+target-version = "py311"
+# SPAN.md is the spec of record; keep its code blocks as written.
+extend-exclude = ["SPAN.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
