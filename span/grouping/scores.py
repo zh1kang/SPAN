@@ -35,13 +35,14 @@ Fitting and scoring cost is reported by the caller as scorer cost (fit_token_cou
 it never enters the shared training compute counter.
 """
 
+import copy
 import hashlib
 import math
 import numbers
 import os
 import zipfile
-from collections.abc import Sequence
-from dataclasses import dataclass, field, replace
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -57,6 +58,7 @@ _DENSE_LIMIT = 65536
 _COUNT_CHUNK_TOKENS = 1 << 22
 _CHUNK_POSITIONS = 1 << 16
 _DISCOUNT_RANGE = (0.1, 0.9)
+_FLOAT16_MAX_EXACT_INT = 2048
 _ZIP_DATE = (1980, 1, 1, 0, 0, 0)
 
 
@@ -440,6 +442,14 @@ class NgramScorer:
     def normalizer_hash(self) -> str | None:
         return None if self.normalizer is None else self.normalizer.normalizer_hash
 
+    def _with_normalizer(self, normalizer: Normalizer) -> "NgramScorer":
+        """Copy with normalizer attached; shares the verified read-only arrays and tables."""
+        if normalizer.scorer_hash != self.scorer_hash:
+            raise ValueError("normalizer was fitted for a different scorer")
+        out = copy.copy(self)
+        object.__setattr__(out, "normalizer", normalizer)
+        return out
+
 
 def _count_trigrams(
     sequences: list[np.ndarray], vocab_size: int, bos_id: int
@@ -491,7 +501,7 @@ def fit_scorer(
     vocab_size: int,
     bos_id: int,
     tokenizer_hash: str,
-    exclude: Sequence[DocManifest],
+    exclude: Iterable[DocManifest],
     discounts: Sequence[float] | None = None,
     history: int = 256,
 ) -> NgramScorer:
@@ -502,9 +512,11 @@ def fit_scorer(
     """
     if not isinstance(manifest, DocManifest):
         raise TypeError("manifest must be a DocManifest")
-    if isinstance(exclude, DocManifest) or not all(
-        isinstance(m, DocManifest) for m in exclude
-    ):
+    if isinstance(exclude, DocManifest):
+        raise TypeError("exclude must be a sequence of DocManifest")
+    # A one-shot iterator would be used up by the type check and skip the overlap check.
+    exclude = tuple(exclude)
+    if not all(isinstance(m, DocManifest) for m in exclude):
         raise TypeError("exclude must be a sequence of DocManifest")
     for other in exclude:
         check_disjoint(manifest, other)
@@ -691,7 +703,7 @@ def fit_normalizer(
             raise ValueError(f"{name} calibration scores must be finite")
         tables.append(_quantile_table(values, n_quantiles))
     normalizer = Normalizer(scorer.scorer_hash, calibration, n_quantiles, tuple(tables))
-    return replace(scorer, normalizer=normalizer)
+    return scorer._with_normalizer(normalizer)
 
 
 def normalize(scorer: NgramScorer, scores: ScoreArrays) -> ScoreArrays:
@@ -774,7 +786,7 @@ def load_scorer(path: str | os.PathLike) -> NgramScorer:
     )
     if normalizer.normalizer_hash != _scalar_str(arrays, "normalizer_hash"):
         raise ValueError("normalizer_hash does not match the artifact contents")
-    return replace(scorer, normalizer=normalizer)
+    return scorer._with_normalizer(normalizer)
 
 
 # Score cache
@@ -806,6 +818,23 @@ def _cache_hash(arrays: dict[str, np.ndarray]) -> str:
     )
 
 
+def _check_float16_exact(scores: ScoreArrays) -> None:
+    # novelty holds integers up to history (positions 0 and 1 hold history itself); float16
+    # stores integers exactly only up to 2048.
+    novelty = scores.novelty[np.isfinite(scores.novelty)]
+    if novelty.size and np.abs(novelty).max() > _FLOAT16_MAX_EXACT_INT:
+        raise ValueError(
+            f"novelty above {_FLOAT16_MAX_EXACT_INT} is not exact in float16; "
+            f"use history <= {_FLOAT16_MAX_EXACT_INT}"
+        )
+    limit = float(np.finfo(np.float16).max)
+    for name in SIGNALS:
+        values = getattr(scores, name)
+        finite = values[np.isfinite(values)]
+        if finite.size and np.abs(finite).max() > limit:
+            raise ValueError(f"{name} magnitude above {limit:g} overflows float16")
+
+
 def save_score_cache(
     path: str | os.PathLike,
     scores: ScoreArrays,
@@ -818,6 +847,7 @@ def save_score_cache(
         raise ValueError(
             f"scores shape {scores.entropy.shape} does not match blocks shape {np.shape(blocks)}"
         )
+    _check_float16_exact(scores)
     arrays = {name: getattr(scores, name).astype("<f2") for name in SIGNALS}
     arrays["format_version"] = np.array(SCORER_FORMAT_VERSION, dtype=np.int64)
     arrays["scorer_hash"] = np.array(scorer_hash, dtype=np.str_)

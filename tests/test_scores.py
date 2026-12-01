@@ -1,3 +1,4 @@
+import dataclasses
 import hashlib
 import itertools
 import math
@@ -270,6 +271,20 @@ def test_fit_refuses_overlap_with_training_manifest():
         fit_scorer(sequences, scorer_manifest, exclude=[shared_hash], **kwargs)
     with pytest.raises(ValueError):
         fit_scorer(sequences, scorer_manifest, exclude=[scorer_manifest], **kwargs)
+
+
+def test_fit_refuses_overlap_from_generator_exclude():
+    sequences = fit_sequences()
+    scorer_manifest = make_manifest("scorer", len(sequences))
+    with pytest.raises(ValueError):
+        fit_scorer(
+            sequences,
+            scorer_manifest,
+            vocab_size=V,
+            bos_id=BOS,
+            tokenizer_hash=TOKENIZER,
+            exclude=(m for m in [make_manifest("dev", 3), scorer_manifest]),
+        )
 
 
 def test_exclude_is_required():
@@ -561,6 +576,93 @@ def test_score_cache_roundtrip(tmp_path):
         save_score_cache(
             path, scores, scorer_hash=scorer.scorer_hash, blocks=blocks[:, :-1]
         )
+
+
+@pytest.mark.parametrize(
+    "name, value, match",
+    [
+        ("novelty", 2049.0, "novelty"),
+        ("entropy", 65505.0, "float16"),
+        ("lagged_surprise", -70000.0, "float16"),
+    ],
+)
+def test_score_cache_refuses_inexact_float16(tmp_path, name, value, match):
+    scorer = fit(fit_sequences())
+    blocks = random_blocks(15, 2, 8)
+    raw = score_blocks(scorer, blocks)
+    path = tmp_path / "cache.npz"
+    arrays = {n: getattr(raw, n).copy() for n in SIGNALS}
+    arrays[name][1, 3] = value
+    with pytest.raises(ValueError, match=match):
+        save_score_cache(
+            path, ScoreArrays(**arrays), scorer_hash=scorer.scorer_hash, blocks=blocks
+        )
+    assert not path.exists()
+
+    # Largest exact values and non-finite values are stored as given.
+    arrays = {n: getattr(raw, n).copy() for n in SIGNALS}
+    arrays["novelty"][1, 3] = 2048.0
+    arrays["entropy"][0, 0] = 65504.0
+    arrays["lagged_surprise"][0, 1] = np.inf
+    save_score_cache(
+        path, ScoreArrays(**arrays), scorer_hash=scorer.scorer_hash, blocks=blocks
+    )
+    cached = load_score_cache(
+        path, scorer_hash=scorer.scorer_hash, blocks_digest=blocks_digest(blocks)
+    )
+    assert cached.novelty[1, 3] == 2048 and cached.entropy[0, 0] == 65504
+    assert np.isposinf(cached.lagged_surprise[0, 1])
+
+
+def test_score_cache_refuses_history_above_float16_integers(tmp_path):
+    scorer = fit(fit_sequences(), history=2049)
+    blocks = random_blocks(16, 2, 8)
+    with pytest.raises(ValueError, match="novelty"):
+        save_score_cache(
+            tmp_path / "cache.npz",
+            score_blocks(scorer, blocks),
+            scorer_hash=scorer.scorer_hash,
+            blocks=blocks,
+        )
+
+
+def test_normalizer_attach_builds_tables_once(tmp_path, monkeypatch):
+    calls = []
+    build = scores_module._build_tables
+
+    def counting_build(*args):
+        calls.append(1)
+        return build(*args)
+
+    monkeypatch.setattr(scores_module, "_build_tables", counting_build)
+    scorer = fit(fit_sequences())
+    assert len(calls) == 1
+    normed = fit_normalizer(
+        scorer, score_blocks(scorer, random_blocks(12, 4, 32)), make_manifest("cal", 4)
+    )
+    assert len(calls) == 1
+    assert normed._tables is scorer._tables
+    assert normed.scorer_hash == scorer.scorer_hash
+
+    # The direct dataclass path rebuilds everything; the artifact must not change.
+    rebuilt = dataclasses.replace(scorer, normalizer=normed.normalizer)
+    calls.clear()
+    assert rebuilt.scorer_hash == normed.scorer_hash
+    assert rebuilt.normalizer_hash == normed.normalizer_hash
+    save_scorer(tmp_path / "attached.npz", normed)
+    save_scorer(tmp_path / "rebuilt.npz", rebuilt)
+    assert (tmp_path / "attached.npz").read_bytes() == (
+        tmp_path / "rebuilt.npz"
+    ).read_bytes()
+
+    loaded = load_scorer(tmp_path / "attached.npz")
+    assert len(calls) == 1
+    assert loaded.scorer_hash == normed.scorer_hash
+    assert loaded.normalizer_hash == normed.normalizer_hash
+    save_scorer(tmp_path / "loaded.npz", loaded)
+    assert (tmp_path / "loaded.npz").read_bytes() == (
+        tmp_path / "attached.npz"
+    ).read_bytes()
 
 
 def test_blocks_digest():
