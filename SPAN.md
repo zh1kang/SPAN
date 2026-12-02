@@ -552,10 +552,12 @@ span/
 │   ├── random_exact.yaml
 │   ├── span_shuffled.yaml
 │   ├── span_entropy.yaml
-│   └── pilot/
-│       ├── phase_lr.yaml
-│       ├── phase_arms.yaml
-│       └── phase_noise.yaml
+│   ├── pilot/
+│   │   ├── phase_lr.yaml
+│   │   ├── phase_arms.yaml
+│   │   └── phase_noise.yaml
+│   └── main/
+│       └── phase_core.yaml
 ├── span/
 │   ├── data/
 │   │   ├── corpus.py

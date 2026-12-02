@@ -22,6 +22,7 @@ REPO = Path(__file__).resolve().parents[1]
 PHASE_LR = REPO / "configs/pilot/phase_lr.yaml"
 PHASE_ARMS = REPO / "configs/pilot/phase_arms.yaml"
 PHASE_NOISE = REPO / "configs/pilot/phase_noise.yaml"
+PHASE_CORE = REPO / "configs/main/phase_core.yaml"
 N_LR_RUNS = len(yaml.safe_load(PHASE_LR.read_text())["runs"])
 LRS = {0.0003, 0.0006, 0.0012, 0.0024, 0.0048}
 PILOT_TOKENS = 200000000
@@ -89,7 +90,7 @@ def test_committed_tables_plan(rm, base, scored_root):
         assert run.out_dir == base / "runs" / "pilot_lr" / run.name
         config = run.sbatch_argv[run.sbatch_argv.index("slurm/train.sbatch") + 1]
         assert (REPO / config).is_file()
-    for path in (PHASE_LR, PHASE_ARMS, PHASE_NOISE):
+    for path in (PHASE_LR, PHASE_ARMS, PHASE_NOISE, PHASE_CORE):
         text = path.read_text()
         assert "data.root" not in text and "test" not in text
         table = yaml.safe_load(text)
@@ -110,6 +111,26 @@ def test_phase_noise_repeats_chosen_lr_ntp_run_at_seed_1(rm, base, scored_root):
     assert sorted(o for o in run.overrides if not o.startswith("seed=")) == sorted(
         o for o in reference.overrides if not o.startswith("seed=")
     )
+
+
+def test_phase_core_runs_core_arms_at_three_seeds(rm, base, scored_root, tmp_path):
+    write_decision(base / "runs", 0.0006, 0.0012)
+    table = yaml.safe_load(PHASE_CORE.read_text())
+    table["scorer_identity"] = scorer_hash(scored_root)
+    path = tmp_path / "phase_core.yaml"
+    path.write_text(yaml.safe_dump(table))
+    runs = rm.plan(path, base / "runs", scored_root)
+    arms = {"ntp", "tst", "random_exact", "span_entropy", "span_shuffled"}
+    assert sorted((r.arm, r.seed) for r in runs) == sorted(
+        (arm, seed) for arm in arms for seed in (0, 1, 2)
+    )
+    for run in runs:
+        assert run.name == f"{run.arm}-s{run.seed}"
+        assert run.out_dir == base / "runs" / "main" / run.name
+        assert run.peak_lr == (0.0006 if run.arm == "ntp" else 0.0012)
+        assert set_value(run, "training.reference_source_tokens") == "1000000000"
+        assert set_value(run, "training.ntp_blocks_per_microbatch") == "64"
+        assert set_value(run, "data.bos_id") == "0"
 
 
 def test_phase_arms_needs_decision(rm, base, scored_root, tmp_path):
