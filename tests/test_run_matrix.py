@@ -21,6 +21,7 @@ from span.training.config import dump_resolved, load_config
 REPO = Path(__file__).resolve().parents[1]
 PHASE_LR = REPO / "configs/pilot/phase_lr.yaml"
 PHASE_ARMS = REPO / "configs/pilot/phase_arms.yaml"
+PHASE_NOISE = REPO / "configs/pilot/phase_noise.yaml"
 N_LR_RUNS = len(yaml.safe_load(PHASE_LR.read_text())["runs"])
 LRS = {0.0003, 0.0006, 0.0012, 0.0024, 0.0048}
 PILOT_TOKENS = 200000000
@@ -88,12 +89,27 @@ def test_committed_tables_plan(rm, base, scored_root):
         assert run.out_dir == base / "runs" / "pilot_lr" / run.name
         config = run.sbatch_argv[run.sbatch_argv.index("slurm/train.sbatch") + 1]
         assert (REPO / config).is_file()
-    for path in (PHASE_LR, PHASE_ARMS):
+    for path in (PHASE_LR, PHASE_ARMS, PHASE_NOISE):
         text = path.read_text()
         assert "data.root" not in text and "test" not in text
         table = yaml.safe_load(text)
         for run in table["runs"]:
             assert (REPO / run["config"]).is_file()
+
+
+def test_phase_noise_repeats_chosen_lr_ntp_run_at_seed_1(rm, base, scored_root):
+    reference = next(
+        r
+        for r in rm.plan(PHASE_LR, base / "runs", scored_root)
+        if r.name == "ntp-lr0.0024-s0"
+    )
+    [run] = rm.plan(PHASE_NOISE, base / "runs", scored_root)
+    assert (run.name, run.arm, run.seed) == ("ntp-lr0.0024-s1", "ntp", 1)
+    assert run.out_dir == base / "runs" / "pilot_noise" / run.name
+    assert run.peak_lr == reference.peak_lr == 0.0024
+    assert sorted(o for o in run.overrides if not o.startswith("seed=")) == sorted(
+        o for o in reference.overrides if not o.startswith("seed=")
+    )
 
 
 def test_phase_arms_needs_decision(rm, base, scored_root, tmp_path):

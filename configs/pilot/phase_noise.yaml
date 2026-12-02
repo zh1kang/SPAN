@@ -1,0 +1,9 @@
+# NTP seed-to-seed noise floor at the chosen pilot LR 2.4e-3 (pilot_lr/lr_decision.json):
+# NTP seed 1 with the settings of ntp-lr0.0024-s0 in phase_lr.yaml. The seed 1 run at 6e-4 in
+# phase_lr.yaml gives the floor that select_lr and pilot_gate use.
+phase: pilot_noise
+bos_id: 0
+lr_decision: null
+set: {training.reference_source_tokens: 200000000, training.ntp_blocks_per_microbatch: 64}
+runs:
+  - {name: ntp-lr0.0024-s1, config: configs/ntp.yaml, seed: 1, set: {training.peak_lr: 0.0024}}
