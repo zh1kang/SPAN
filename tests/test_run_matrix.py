@@ -22,7 +22,7 @@ REPO = Path(__file__).resolve().parents[1]
 PHASE_LR = REPO / "configs/pilot/phase_lr.yaml"
 PHASE_ARMS = REPO / "configs/pilot/phase_arms.yaml"
 N_LR_RUNS = len(yaml.safe_load(PHASE_LR.read_text())["runs"])
-LRS = {0.0003, 0.0006, 0.0012, 0.0024}
+LRS = {0.0003, 0.0006, 0.0012, 0.0024, 0.0048}
 PILOT_TOKENS = 200000000
 
 
@@ -76,7 +76,7 @@ def test_committed_tables_plan(rm, base, scored_root):
     assert [r.name for r in runs] == [
         f"{arm}-lr{lr}-s0"
         for arm in ("ntp", "tst")
-        for lr in ("0.0003", "0.0006", "0.0012", "0.0024")
+        for lr in ("0.0003", "0.0006", "0.0012", "0.0024", "0.0048")
     ] + ["ntp-lr0.0006-s1"]
     assert {r.arm for r in runs} == {"ntp", "tst"}
     assert [(r.seed, r.peak_lr) for r in runs if r.seed != 0] == [(1, 0.0006)]
