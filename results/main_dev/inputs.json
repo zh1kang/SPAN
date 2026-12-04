@@ -1,0 +1,87 @@
+{
+ "schema_version": 1,
+ "note": "Supplied metadata for span.analysis.main_dev. Every NLL, count and time in the generated files comes from the snapshot; the values here are provenance and costs that the snapshot does not hold, each with its source.",
+ "snapshot": {
+  "file": "source/verify_main.json",
+  "sha256": "bee2331b27e72442e8d04d057955c49c21ea3b8d4b1468ec35a9151e6d011841",
+  "producer": "source/verify_main.py",
+  "producer_sha256": "207fa9d6b0b5c9677ac73438bb760bf9392ca6e1b262a575f09cfe09cbc2de38",
+  "producer_run": "Della login node, from /scratch/gpfs/JORDANAT/caleb/span, reading runs/main/ledger.json, each run_manifest.json, metrics.jsonl and checkpoint file, and sacct; read-only",
+  "copy": "byte-identical copy of the session snapshot that the method audit read; sha256 above"
+ },
+ "training": {
+  "commit": "cdae72433ae0f5c04ea246096f8484a92851c685",
+  "run_table": "configs/main/phase_core.yaml",
+  "parameters": 35660288,
+  "parameters_source": "tests/test_model.py asserts this count for the default TransformerConfig; the arm configs change only max_context, which holds no parameters (RoPE)",
+  "gpu": "one non-MIG 80 GB GPU per job (slurm/train.sbatch --gres=gpu:1, --constraint=nomig&gpu80); ntp-s0 recorded NVIDIA A100 80GB PCIe; the GPU model of the other 14 runs is in their manifests and is not in the snapshot",
+  "source_sha256_at_commit": {
+   "SPAN.md": "e6c385ca22575b1f75f367fdcf1138e3a59be7bdb73e39fb6db21aab2789e9e9",
+   "uv.lock": "08c6382560ec2d1e5c430653d6cec63d0821aba7b66802fb14574d5193232eda",
+   "configs/main/phase_core.yaml": "80e26400ae1b06c3b6714df5a3e9604d4d019471849bdf6c58ce093a5112f9ea",
+   "configs/ntp.yaml": "214a174aa6d49eabe04b731f1542d286d13e0638392618f7e57bc6383be64981",
+   "configs/tst_fixed.yaml": "b87fb41d88917ccffe7f3cffa2934dd325057f716af98b1546af33fee18503f0",
+   "configs/random_exact.yaml": "fad8d8413c4c9067a857e266b9ff8369127abb7e9cd8293600a0929a9de36b7a",
+   "configs/span_entropy.yaml": "49809a3c73b59b3c5c0c0497386ed308b39a5f4836ca1c05359aba2d011219c8",
+   "configs/span_shuffled.yaml": "260165e948ffae8b61cf729a9b670df34991f4bb02ac493bf009319a9e72918b",
+   "scripts/train.py": "a6de999d997ab36dbfb9bf7c6931d4301f5bb2537201922fa8e5eb599af71ead",
+   "scripts/evaluate.py": "e150eb3de4234813a2ca8d4a5c3625daa891408f77413e9d02c67208eeda0982",
+   "span/training/trainer.py": "250fbd65d4d89ef200aafbcc767403bd0529cacaa5981f46f5dd433415f307a5",
+   "span/training/objectives.py": "3524311d30f28b3438e32158510d7db3106c62d0b13d084e7b488a7f93807713",
+   "span/grouping/partition.py": "b08ecac9b308eb94b816215acb464b0191e0850cc61ecabef9d4c518436322e1",
+   "span/evaluation/language_modeling.py": "de2d2f2afee0239401c0113c180617c25c2bc270f16863b71bab3d87ddc6165c"
+  },
+  "source_sha256_note": "computed with git show cdae724:PATH | shasum -a 256"
+ },
+ "checkpoints": {
+  "source": "span-eval-protocol-v1.md section 9, copied there from each run_manifest.json; the snapshot field ck_ok records that the file hash matched the manifest",
+  "sha256": {
+   "ntp-s0": "26729da8664982fb2821290af2419371a1aaf21912b0393b3ec6b32ede22ebc7",
+   "ntp-s1": "1265cf65df6ef135ea08ad9c3ae5c61457625b65343732f6897508c42e6a284c",
+   "ntp-s2": "b8fa0c0a8b630882c5ed1a3f738aa5850443f7fca3c962220b1c84071d0a44df",
+   "tst-s0": "a05ea8f93088849eb3a6a351ff014ae11505e3f297a5cbc10b7287bd15c3b115",
+   "tst-s1": "69defb5950ba85fc1f4bea0802e2e96fbe865410cda48ab5fb93d4a7a4bd1ee9",
+   "tst-s2": "f7ab7dd6da0d26cf24f1baf7ed76883b74771978ff741b8edd080448f11236d8",
+   "random_exact-s0": "b6f3cca344b7613679e7585bd92279181b4724cafeb1dc826957ae4435f0b315",
+   "random_exact-s1": "4d7774d10d612927c0073241cd0a16cfad856350281399ef47307a4972ad6e97",
+   "random_exact-s2": "b4ec3fffbb9bf587980a662b9edfbe36850a784ab598e36cd1b14c3768ec9cf8",
+   "span_entropy-s0": "6bec8972305da0731aacb5dd3eff036035158295bfeeaa24a457a0948edfd31b",
+   "span_entropy-s1": "2fa6ca3dee3e161cf3cf8620c846925acff6e03f228ec030eee4241692735dd0",
+   "span_entropy-s2": "ace6b9cd28201aa5a510eb8b8382214eb0d29bfb20f4b16158f9ad55de0e9e7f",
+   "span_shuffled-s0": "b53a218e9b17708eead36aa3126e9c4546bb18d92114519f70c66142125eedd7",
+   "span_shuffled-s1": "8f5e249c2569dc9ebbf06f4f09903668adb76be7f06824141c576faef9d3ff58",
+   "span_shuffled-s2": "28b393b92fed52618b3289d2c70c366870465e6317065af3e65376eb73781f73"
+  }
+ },
+ "data": {
+  "source": "span-eval-protocol-v1.md section 9 and the prepare_data job record in the project notes",
+  "dataset": "FineWeb-Edu sample/10BT, revision 87f09149ef4734204d70ed1d046ddc9ca3f2b8f9",
+  "prepare_manifest_sha256": "2e90b61f7a2a8480ee85f6112bfa2d5b14558a1c7b39d3acf619f491b4f50271",
+  "dev_manifest_digest": "34f1c13b3fd8a172f42cd390dc1b2f87fbc495547b8bf9c47c39b9e090f527c8",
+  "tokenizer_sha256": "75e2db59ac7e988230af498fb65b28bf255abb77baed6a0260fdbe9453585e44",
+  "train_tokens": "10.11B tokens in 9.14M documents",
+  "train_full_block_tokens": "5.77B tokens in document-local 1,024-token blocks, from 2.75M documents (30% of train documents)",
+  "dev_filtered": {"windows": 5580, "docs": 2711, "targets": 5713920, "utf8_bytes": 24419351},
+  "dev_unfiltered": {"windows": 14533, "docs": 8958, "targets": 10000750, "utf8_bytes": 43094112}
+ },
+ "scorer": {
+  "source": "project notes for fit_scorer job 18755565 and span-eval-protocol-v1.md section 5",
+  "scorer_hash": "3285179852b99eb2c6f25c2ff30868a2e7ad7ad7c83c28d7f77912469e11f940",
+  "cpu_job_id": "18755565",
+  "cpu_job_elapsed": "1:47:12",
+  "cpu_job_elapsed_s": 6432,
+  "cpu_job_resources": "4 CPUs, 64 GB requested, MaxRSS 19.5 GiB, no GPU",
+  "cpu_job_note": "the full one-time build of the shared score cache, used by all six Span-entropy and Span-shuffled runs; Slurm elapsed time, not CPU time; not part of any GPU-hour total",
+  "partial_one_time_s": 54.9,
+  "partial_one_time_note": "counters.scorer_one_time_seconds: n-gram fit 47.0 s plus calibration scoring 7.9 s on 110.0M tokens; excludes train-cache scoring (4,374.7 s), quantile fitting, serialization, compression and cache I/O, so it is not the full scorer cost",
+  "amortized_charge_s_per_span_run": 988.3,
+  "amortized_note": "counters.scorer_amortized_seconds: a per-block scoring rate times the blocks partitioned; a charge, not time measured during training"
+ },
+ "references": {
+  "span-method-audit.txt": "b5b7fc32100b28b17e56f3a5a4bd6dc1db4d17569cf531e6803639329c04a204",
+  "span-literature-verification.txt": "da939794c5d4f12d882676f7695bdc26ff2dbb95cf9d4cd147e2b7e2532bf9da",
+  "span-eval-protocol-v1.md": "9024d209b571fb6133633de0876d7e60fdb93fed6091bcc298e277d211d45ec9",
+  "final-eval-review.txt": "a1838e55c3243ff2a96f8e29b4501e4b391c5d650742c3edc56b254ffabf788b",
+  "note": "local project handoff files, not in this repository"
+ }
+}

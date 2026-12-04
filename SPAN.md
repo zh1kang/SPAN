@@ -8,6 +8,8 @@ This document specifies a proposed research implementation. It does not report c
 
 **Version 2 (frozen design).** Changes from version 1 are listed at the end.
 
+**Status.** The sections below are the original design and are unchanged. The completed scope is smaller: the pilot runs, the gate, and the 15 core main runs (five core arms at seeds 0, 1, 2, 1B NTP-reference tokens, peak LR 2.4e-3) at commit `cdae724`, evaluated on the development split only. On development NLL, Span-entropy did not beat TST-4 in any seed. No test split was evaluated. The exploratory arms, the iso-data panel, the time-to-quality endpoint, and the Section 11.2-11.3 diagnostics were not run. Results, limits, and the full list of items not completed are in [results/README.md](results/README.md).
+
 ## 1. Research problem
 
 A decoder-only transformer normally executes its entire network for every input token and learns to predict the next token. Every sequence position therefore receives approximately the same dense feed-forward computation, even though language contains regions with very different predictability, redundancy, and sensitivity to token order.

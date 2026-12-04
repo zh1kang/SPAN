@@ -27,8 +27,9 @@ module-root = ""
 
 [tool.ruff]
 target-version = "py311"
-# SPAN.md is the spec of record; keep its code blocks as written.
-extend-exclude = ["SPAN.md"]
+# SPAN.md is the spec of record; keep its code blocks as written. The snapshot script under
+# results/main_dev/source is a byte-identical provenance copy, pinned by sha256.
+extend-exclude = ["SPAN.md", "results/main_dev/source"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
