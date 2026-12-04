@@ -5,6 +5,7 @@ __pycache__/
 # Run outputs stay untracked; only the small dev results package below is tracked.
 results/*
 !results/README.md
+!results/figures/
 !results/main_dev/
 results/main_dev/*
 !results/main_dev/inputs.json

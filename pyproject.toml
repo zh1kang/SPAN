@@ -17,6 +17,9 @@ dev = [
     "pytest",
     "ruff",
 ]
+plots = [
+    "matplotlib>=3.11.2",
+]
 
 [build-system]
 requires = ["uv_build>=0.8.22,<0.9"]
